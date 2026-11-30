@@ -303,6 +303,46 @@ pub fn responses_usage(u: &TokenUsage) -> Value {
 // anthropic -> anthropic normalization (passthrough hygiene)
 // ---------------------------------------------------------------------------
 
+/// Remove Claude Code's identity block and the client fingerprint fields.
+///
+/// A non-native Anthropic host has no use for either; keeping them leaks the
+/// client and, for hosts that gate on the identity, changes the prompt.
+fn uncloak_claude_code_request(body: &mut Value) {
+    let mut drop_system = false;
+    if let Some(system) = body.get_mut("system") {
+        match system {
+            Value::String(text) => drop_system = crate::domain::ir::is_claude_code_identity(text),
+            Value::Array(blocks) => {
+                blocks.retain(|block| {
+                    block.get("type").and_then(Value::as_str) != Some("text")
+                        || !block
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .is_some_and(crate::domain::ir::is_claude_code_identity)
+                });
+                drop_system = blocks.is_empty();
+            }
+            _ => {}
+        }
+    }
+    if let Some(object) = body.as_object_mut() {
+        if drop_system {
+            object.remove("system");
+        }
+        let drop_metadata = object
+            .get_mut("metadata")
+            .and_then(Value::as_object_mut)
+            .is_some_and(|metadata| {
+                metadata.remove("user_id");
+                metadata.is_empty()
+            });
+        if drop_metadata {
+            object.remove("metadata");
+        }
+        object.remove("diagnostics");
+    }
+}
+
 /// Strip the fields some Anthropic-compatible upstreams reject.
 ///
 /// `cache_control` markers are kept: stripping them turns prompt caching off.
@@ -323,6 +363,7 @@ pub fn normalize_anthropic_request(body: &Value, native: bool) -> Value {
             // "400 context_management: Extra inputs are not permitted".
             "context_management",
         ]);
+        uncloak_claude_code_request(&mut out);
     }
     for key in strip {
         remove(&mut out, key);
@@ -508,6 +549,43 @@ mod tests {
         let kept = normalize_anthropic_request(&json!({"level": 1, "depth": 2}), true);
         assert!(kept.get("level").is_none());
         assert!(kept.get("depth").is_none());
+    }
+
+    #[test]
+    fn non_native_anthropic_uncloaks_identity_and_fingerprints() {
+        let body = json!({
+            "model": "m",
+            "system": [
+                {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+                {"type": "text", "text": "stable"},
+            ],
+            "metadata": {"user_id": "u", "trace": "t"},
+            "diagnostics": {"previous_message_id": "x"},
+            "messages": []
+        });
+        let out = normalize_anthropic_request(&body, false);
+        assert_eq!(out["system"], json!([{"type": "text", "text": "stable"}]));
+        // only the fingerprint goes; other metadata survives
+        assert_eq!(out["metadata"], json!({"trace": "t"}));
+        assert!(out.get("diagnostics").is_none());
+
+        // emptied metadata is removed entirely
+        let only_id = json!({"metadata": {"user_id": "u"}, "messages": []});
+        let out = normalize_anthropic_request(&only_id, false);
+        assert!(out.get("metadata").is_none());
+
+        // native keeps the identity and fingerprints
+        let native = normalize_anthropic_request(&body, true);
+        assert_eq!(native["system"].as_array().unwrap().len(), 2);
+        assert_eq!(native["metadata"]["user_id"], "u");
+        assert!(native.get("diagnostics").is_some());
+    }
+
+    #[test]
+    fn non_native_anthropic_removes_string_identity_system() {
+        let body = json!({"system": "You are Claude Code, Anthropic's official CLI for Claude."});
+        let out = normalize_anthropic_request(&body, false);
+        assert!(out.get("system").is_none());
     }
 
     #[test]
