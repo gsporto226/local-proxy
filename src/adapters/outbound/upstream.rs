@@ -52,8 +52,7 @@ fn antigravity_envelope(body: &mut Value, session_id: &str) {
             .pointer("/request/contents")
             .and_then(Value::as_array)
             .and_then(|c| c.iter().find(|m| m["role"] == "user"))
-            .map(|m| m["parts"].to_string())
-            .unwrap_or_default();
+            .map_or_default(|m| m["parts"].to_string());
         let digest = Sha256::digest(first.as_bytes());
         format!(
             "local-proxy-{:x}",
