@@ -236,8 +236,8 @@ fn user_content(parts: &[&Part]) -> Value {
 
 fn encode_messages(req: &Request) -> Vec<Value> {
     let mut out = Vec::new();
-    if !req.system.is_empty() {
-        let text: Vec<&str> = super::system_texts(&req.system).collect();
+    let text: Vec<&str> = super::system_texts(&req.system).collect();
+    if !text.is_empty() {
         out.push(json!({"role": "system", "content": text.join("\n")}));
     }
     for m in &req.messages {

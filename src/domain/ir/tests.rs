@@ -893,3 +893,37 @@ fn billing_block_is_dropped_for_non_anthropic_formats() {
     let o = anthropic_to_openai_request(body).unwrap();
     assert_eq!(o["messages"][0]["content"], "stable");
 }
+
+#[test]
+fn claude_code_identity_is_dropped_for_non_anthropic_formats() {
+    let body = json!({"model": "m", "max_tokens": 1, "system": [
+        {"type": "text", "text": "x-anthropic-billing-header: cch=1;"},
+        {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+        {"type": "text", "text": "Project instructions."},
+    ], "messages": [{"role": "user", "content": "hi"}]});
+    let o = anthropic_to_openai_request(body.clone()).unwrap();
+    assert_eq!(o["messages"][0]["content"], "Project instructions.");
+    let r = anthropic_to_responses_request(body.clone()).unwrap();
+    assert_eq!(r["instructions"], "Project instructions.");
+    let g = req(Format::Anthropic, Format::Gemini, body).unwrap();
+    assert_eq!(
+        g["request"]["systemInstruction"]["parts"][0]["text"],
+        "Project instructions."
+    );
+}
+
+#[test]
+fn identity_only_system_leaves_no_system_message() {
+    let body = json!({"model": "m", "max_tokens": 1, "system": [
+        {"type": "text", "text": "x-anthropic-billing-header: cch=1;"},
+        {"type": "text", "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK."},
+    ], "messages": [{"role": "user", "content": "hi"}]});
+    let o = anthropic_to_openai_request(body.clone()).unwrap();
+    assert!(o["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|m| m["role"] != "system"));
+    let r = anthropic_to_responses_request(body).unwrap();
+    assert!(r.get("instructions").is_none());
+}
