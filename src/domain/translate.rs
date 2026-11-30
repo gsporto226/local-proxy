@@ -593,6 +593,14 @@ mod tests {
         assert_eq!(native["system"].as_array().unwrap().len(), 3);
         assert_eq!(native["metadata"]["user_id"], "u");
         assert!(native.get("diagnostics").is_some());
+
+        // billing and identity alone leave no system at all
+        let stripped = json!({"system": [
+            {"type": "text", "text": "x-anthropic-billing-header: cch=1;"},
+            {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+        ]});
+        let out = normalize_anthropic_request(&stripped, false, false);
+        assert!(out.get("system").is_none());
     }
 
     #[test]
@@ -613,6 +621,10 @@ mod tests {
     fn non_native_anthropic_removes_string_identity_system() {
         let body = json!({"system": "You are Claude Code, Anthropic's official CLI for Claude."});
         let out = normalize_anthropic_request(&body, false, false);
+        assert!(out.get("system").is_none());
+
+        let billing = json!({"system": "x-anthropic-billing-header: cch=1;"});
+        let out = normalize_anthropic_request(&billing, false, false);
         assert!(out.get("system").is_none());
     }
 

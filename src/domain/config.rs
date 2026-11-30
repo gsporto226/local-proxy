@@ -201,6 +201,10 @@ impl Provider {
     ///
     /// Such a provider impersonates the CLI on purpose, so uncloaking leaves
     /// its request untouched: the identity and billing block are wanted there.
+    ///
+    /// shortcut: reads the config, not the credential kind, so an `oauth`
+    /// provider connected with an API key also skips uncloaking while
+    /// injecting no identity; tighten it if that combination shows up.
     #[must_use]
     pub fn keeps_claude_identity(&self) -> bool {
         self.oauth
