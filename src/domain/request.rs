@@ -124,9 +124,11 @@ pub fn request_effort(body: &[u8]) -> Option<String> {
 /// per-format hygiene the passthrough has always applied.
 fn same_format_request(format: Format, provider: &Provider, body: Value) -> Value {
     match format {
-        Format::Anthropic => {
-            translate::normalize_anthropic_request(&body, provider.is_native_anthropic())
-        }
+        Format::Anthropic => translate::normalize_anthropic_request(
+            &body,
+            provider.is_native_anthropic(),
+            provider.keeps_claude_identity(),
+        ),
         // Gemini is upstream-only, so it never reaches here as a client format.
         Format::Openai | Format::Gemini => body,
         // The ChatGPT backend rejects stored responses; make `store` explicit
@@ -173,9 +175,15 @@ fn text_len(value: &Value) -> usize {
 /// Body for an Anthropic `/v1/messages/count_tokens` call: the client's own
 /// body with the model rewritten upstream and the generation-only fields the
 /// endpoint rejects (`max_tokens`, `stream`) dropped.
+///
+/// A non-native host gets the same uncloaking as `/v1/messages`, or the
+/// identity would still reach it through this endpoint.
 #[must_use]
-pub fn count_tokens_body(body: Value, upstream_model: &str) -> Value {
+pub fn count_tokens_body(body: Value, upstream_model: &str, provider: &Provider) -> Value {
     let mut out = body;
+    if !provider.is_native_anthropic() && !provider.keeps_claude_identity() {
+        translate::uncloak_claude_code_request(&mut out);
+    }
     out["model"] = json!(upstream_model);
     if let Some(object) = out.as_object_mut() {
         for key in ["max_tokens", "stream", "stream_options"] {
@@ -215,13 +223,98 @@ mod tests {
             "tools": [{"name": "t"}],
             "messages": [{"role": "user", "content": "hi"}]
         });
-        let out = count_tokens_body(body, "claude-sonnet-4-5");
+        let out = count_tokens_body(body, "claude-sonnet-4-5", &Provider::default());
         assert_eq!(out["model"], "claude-sonnet-4-5");
         assert!(out.get("max_tokens").is_none());
         assert!(out.get("stream").is_none());
         // the parts the provider counts must survive
         assert_eq!(out["tools"][0]["name"], "t");
         assert_eq!(out["messages"][0]["content"], "hi");
+    }
+
+    #[test]
+    fn prepare_upstream_body_keeps_claude_identity_when_the_provider_sends_it() {
+        let provider = crate::domain::config::Provider {
+            name: "relay".to_string(),
+            base_url: "http://127.0.0.1:9".to_string(),
+            format: ProviderFormat::Anthropic,
+            oauth: Some(crate::domain::config::OAuthProvider {
+                identity: Some(
+                    "You are Claude Code, Anthropic's official CLI for Claude.".to_string(),
+                ),
+                ..crate::domain::config::OAuthProvider::default()
+            }),
+            ..crate::domain::config::Provider::default()
+        };
+        let identity = json!({
+            "type": "text",
+            "text": "You are Claude Code, Anthropic's official CLI for Claude.",
+            "cache_control": {"type": "ephemeral"}
+        });
+        let body = json!({
+            "model": "claude-x",
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cch=1;"},
+                identity,
+                {"type": "text", "text": "Project instructions."},
+            ],
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let prepared = prepare_upstream_body(
+            crate::domain::ir::Format::Anthropic,
+            &provider,
+            "claude-x",
+            body,
+            None,
+            None,
+            "",
+            false,
+        )
+        .unwrap();
+        // The provider is configured to impersonate Claude Code, so the client's
+        // block (and its cache breakpoint) must reach it untouched.
+        assert_eq!(prepared["system"][1], identity);
+        assert_eq!(prepared["system"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn count_tokens_body_uncloaks_only_for_non_native_hosts() {
+        let body = || {
+            json!({
+                "model": "m",
+                "system": [
+                    {"type": "text", "text": "x-anthropic-billing-header: cch=1;"},
+                    {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+                    {"type": "text", "text": "Project instructions."},
+                ],
+                "metadata": {"user_id": "u"},
+                "diagnostics": {"previous_message_id": "x"},
+                "messages": [{"role": "user", "content": "hi"}]
+            })
+        };
+        let compatible = crate::domain::config::Provider {
+            name: "kimi".to_string(),
+            base_url: "https://api.moonshot.ai/anthropic".to_string(),
+            format: ProviderFormat::Anthropic,
+            ..crate::domain::config::Provider::default()
+        };
+        let out = count_tokens_body(body(), "m", &compatible);
+        assert_eq!(
+            out["system"],
+            json!([{"type": "text", "text": "Project instructions."}])
+        );
+        assert!(out.get("metadata").is_none());
+        assert!(out.get("diagnostics").is_none());
+
+        let native = crate::domain::config::Provider {
+            name: "anthropic".to_string(),
+            base_url: "https://api.anthropic.com".to_string(),
+            format: ProviderFormat::Anthropic,
+            ..crate::domain::config::Provider::default()
+        };
+        let kept = count_tokens_body(body(), "m", &native);
+        assert_eq!(kept["system"].as_array().unwrap().len(), 3);
+        assert_eq!(kept["metadata"]["user_id"], "u");
     }
 
     #[test]

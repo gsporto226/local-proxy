@@ -23,6 +23,9 @@ use crate::ports::{
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
+/// User-Agent sent to a cloaked provider that pins none of its own.
+const UNCLOAK_USER_AGENT: &str = "opencode/2.1.0";
+
 #[derive(Debug, PartialEq, Eq)]
 struct DiscoveredModel {
     id: String,
@@ -878,7 +881,12 @@ impl ProviderClient {
             };
             headers.insert(name, value);
         }
-        apply_hints(&mut headers, &hints, self.format)?;
+        // Providers that impersonate Claude Code on purpose (`oauth.identity`)
+        // and the native API keep the client's identity; everything else must
+        // not look like Claude Code.
+        let cloaks = self.identity.is_none()
+            && !crate::domain::config::is_native_anthropic(self.format, &self.base_url);
+        apply_hints(&mut headers, &hints, self.format, cloaks)?;
 
         tracing::debug!(
             target: crate::LOG_TARGET,
@@ -969,29 +977,63 @@ impl ProviderClient {
 /// `User-Agent`, so the real client's replaces a stale catalog one.
 /// Prompt-cache betas (e.g. `extended-cache-ttl` for `ttl: "1h"` blocks) live
 /// in the client's `anthropic-beta` and are merged into ours.
+///
+/// When `cloaks`, the request must not look like Claude Code: a pinned
+/// `User-Agent` that is not itself `claude-cli/` wins (Antigravity's backend
+/// gates on that fingerprint), otherwise the client's `claude-cli/` UA becomes
+/// [`UNCLOAK_USER_AGENT`], and `claude-code-*` betas are dropped.
 fn apply_hints(
     headers: &mut HeaderMap,
     hints: &ClientHints,
     format: ProviderFormat,
+    cloaks: bool,
 ) -> Result<(), UpstreamError> {
     if let Some(ua) = hints
         .user_agent
         .as_deref()
         .filter(|u| u.starts_with("claude-cli/"))
     {
-        if let Ok(value) = HeaderValue::from_str(ua) {
-            headers.insert(USER_AGENT, value);
+        let pinned = cloaks
+            && headers
+                .get(USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|u| !u.starts_with("claude-cli/"));
+        if !pinned {
+            let ua = if cloaks { UNCLOAK_USER_AGENT } else { ua };
+            if let Ok(value) = HeaderValue::from_str(ua) {
+                headers.insert(USER_AGENT, value);
+            }
         }
     }
     if format == ProviderFormat::Anthropic {
-        if let Some(merged) = merge_betas(
-            headers.get("anthropic-beta").and_then(|v| v.to_str().ok()),
-            hints.anthropic_beta.as_deref(),
-        ) {
-            headers.insert("anthropic-beta", ProviderClient::header_value(&merged)?);
+        let ours = headers.get("anthropic-beta").and_then(|v| v.to_str().ok());
+        if let Some(merged) = merge_betas(ours, hints.anthropic_beta.as_deref()) {
+            let merged = if cloaks {
+                without_client_betas(&merged)
+            } else {
+                Some(merged)
+            };
+            match merged {
+                Some(value) => {
+                    headers.insert("anthropic-beta", ProviderClient::header_value(&value)?);
+                }
+                None => {
+                    headers.remove("anthropic-beta");
+                }
+            }
         }
     }
     Ok(())
+}
+
+/// Drop the beta flags that name the client. `None` when nothing is left.
+fn without_client_betas(list: &str) -> Option<String> {
+    let kept: Vec<&str> = list
+        .split(',')
+        .map(str::trim)
+        .filter(|beta| !beta.is_empty() && !beta.starts_with("claude-code-"))
+        .collect();
+    (!kept.is_empty()).then(|| kept.join(","))
 }
 
 /// Union of two comma-separated `anthropic-beta` lists, ours first, deduplicated.
@@ -1394,6 +1436,12 @@ mod tests {
         let (base, rx) = header_capture_server().await;
         let mut p = provider(ProviderFormat::Anthropic);
         p.base_url = base;
+        // A plain non-native provider is now cloaked; this test is about the
+        // uncloaked path, which an `oauth.identity` provider exercises.
+        p.oauth = Some(crate::domain::config::OAuthProvider {
+            identity: Some("You are Claude Code, Anthropic's official CLI for Claude.".into()),
+            ..crate::domain::config::OAuthProvider::default()
+        });
         p.headers = std::collections::HashMap::from([(
             "user-agent".to_string(),
             "claude-cli/2.1.0 (external, cli)".to_string(),
@@ -1443,6 +1491,184 @@ mod tests {
         assert_eq!(
             received.get("user-agent").and_then(|v| v.to_str().ok()),
             Some("claude-cli/2.1.0 (external, cli)")
+        );
+    }
+
+    fn claude_code_hints() -> ClientHints {
+        ClientHints {
+            user_agent: Some("claude-cli/9.9.9 (external, cli)".to_string()),
+            anthropic_beta: None,
+        }
+    }
+
+    #[test]
+    fn cloaked_providers_get_the_opencode_user_agent() {
+        let mut headers = HeaderMap::new();
+        apply_hints(
+            &mut headers,
+            &claude_code_hints(),
+            ProviderFormat::Openai,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            headers.get(USER_AGENT).and_then(|v| v.to_str().ok()),
+            Some("opencode/2.1.0")
+        );
+    }
+
+    #[test]
+    fn a_pinned_user_agent_survives_cloaking() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            USER_AGENT,
+            HeaderValue::from_static(
+                "antigravity/hub/2.35.2 (aidev_client; os_type=darwin; arch=arm64; cl=1029311855)",
+            ),
+        );
+        apply_hints(
+            &mut headers,
+            &claude_code_hints(),
+            ProviderFormat::Gemini,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            headers.get(USER_AGENT).and_then(|v| v.to_str().ok()),
+            Some(
+                "antigravity/hub/2.35.2 (aidev_client; os_type=darwin; arch=arm64; cl=1029311855)"
+            )
+        );
+    }
+
+    #[test]
+    fn a_pinned_claude_cli_user_agent_does_not_survive_cloaking() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            USER_AGENT,
+            HeaderValue::from_static("claude-cli/2.1.0 (external, cli)"),
+        );
+        apply_hints(
+            &mut headers,
+            &claude_code_hints(),
+            ProviderFormat::Anthropic,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            headers.get(USER_AGENT).and_then(|v| v.to_str().ok()),
+            Some("opencode/2.1.0")
+        );
+    }
+
+    #[test]
+    fn an_uncloaked_provider_takes_the_client_user_agent() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            USER_AGENT,
+            HeaderValue::from_static("claude-cli/2.1.0 (external, cli)"),
+        );
+        apply_hints(
+            &mut headers,
+            &claude_code_hints(),
+            ProviderFormat::Anthropic,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            headers.get(USER_AGENT).and_then(|v| v.to_str().ok()),
+            Some("claude-cli/9.9.9 (external, cli)")
+        );
+    }
+
+    #[test]
+    fn other_clients_keep_their_own_user_agent_when_cloaking() {
+        let hints = ClientHints {
+            user_agent: Some("curl/8.5.0".to_string()),
+            anthropic_beta: None,
+        };
+        let mut headers = HeaderMap::new();
+        apply_hints(&mut headers, &hints, ProviderFormat::Openai, true).unwrap();
+        assert!(headers.get(USER_AGENT).is_none());
+    }
+
+    #[test]
+    fn cloaking_drops_the_beta_that_names_claude_code() {
+        let hints = ClientHints {
+            user_agent: None,
+            anthropic_beta: Some(
+                "claude-code-20250219,interleaved-thinking-2025-05-14".to_string(),
+            ),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "anthropic-beta",
+            HeaderValue::from_static("oauth-2025-04-20,claude-code-20250219"),
+        );
+        apply_hints(&mut headers, &hints, ProviderFormat::Anthropic, true).unwrap();
+        assert_eq!(
+            headers.get("anthropic-beta").and_then(|v| v.to_str().ok()),
+            Some("oauth-2025-04-20,interleaved-thinking-2025-05-14")
+        );
+    }
+
+    #[test]
+    fn an_uncloaked_provider_keeps_the_client_beta_list() {
+        let hints = ClientHints {
+            user_agent: None,
+            anthropic_beta: Some(
+                "claude-code-20250219,interleaved-thinking-2025-05-14".to_string(),
+            ),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "anthropic-beta",
+            HeaderValue::from_static("oauth-2025-04-20,claude-code-20250219"),
+        );
+        apply_hints(&mut headers, &hints, ProviderFormat::Anthropic, false).unwrap();
+        assert_eq!(
+            headers.get("anthropic-beta").and_then(|v| v.to_str().ok()),
+            Some("oauth-2025-04-20,claude-code-20250219,interleaved-thinking-2025-05-14")
+        );
+    }
+
+    #[test]
+    fn a_beta_list_with_nothing_left_is_removed() {
+        let hints = ClientHints {
+            user_agent: None,
+            anthropic_beta: Some("claude-code-20250219".to_string()),
+        };
+        let mut headers = HeaderMap::new();
+        apply_hints(&mut headers, &hints, ProviderFormat::Anthropic, true).unwrap();
+        assert!(headers.get("anthropic-beta").is_none());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn cloaked_provider_sends_the_opencode_user_agent_end_to_end() {
+        let _guard = crate::TEST_STATE_LOCK.lock().unwrap();
+
+        let (base, rx) = header_capture_server().await;
+        let mut p = provider(ProviderFormat::Anthropic);
+        p.base_url = base;
+        p.headers = std::collections::HashMap::from([(
+            "user-agent".to_string(),
+            "claude-cli/2.1.0 (external, cli)".to_string(),
+        )]);
+        let client = connector()
+            .client(&p, "default", false, Some(api_key("key")))
+            .unwrap();
+        client
+            .send(UpstreamRequest {
+                hints: claude_code_hints(),
+                ..request(json!({}), None, "")
+            })
+            .await
+            .unwrap();
+        let received = rx.await.unwrap();
+        assert_eq!(
+            received.get("user-agent").and_then(|v| v.to_str().ok()),
+            Some("opencode/2.1.0")
         );
     }
 

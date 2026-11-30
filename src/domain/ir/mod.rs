@@ -69,10 +69,27 @@ pub struct Request {
 /// would break automatic prefix caching from the first token.
 pub const BILLING_PREFIX: &str = "x-anthropic-billing-header:";
 
-/// The text of the system blocks, minus Claude Code's billing block.
+/// Whether `text` is one of Claude Code's identity system blocks.
+///
+/// The identity is a client fingerprint. Providers other than Anthropic get
+/// no value from it, so [`system_texts`] drops it.
+#[must_use]
+pub fn is_claude_code_identity(text: &str) -> bool {
+    matches!(
+        text.trim(),
+        "You are Claude Code, Anthropic's official CLI for Claude."
+            | "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK."
+            | "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+    )
+}
+
+/// The text of the system blocks, minus Claude Code's billing and identity
+/// blocks.
 pub fn system_texts(system: &[Block]) -> impl Iterator<Item = &str> {
     system.iter().filter_map(|b| match &b.part {
-        Part::Text(t) if !t.starts_with(BILLING_PREFIX) => Some(t.as_str()),
+        Part::Text(t) if !t.starts_with(BILLING_PREFIX) && !is_claude_code_identity(t) => {
+            Some(t.as_str())
+        }
         _ => None,
     })
 }

@@ -366,7 +366,7 @@ pub async fn handle_count_tokens(app: &AppState, req: ChatRequest<'_>) -> Result
         return Ok(estimate);
     }
     let sent = UpstreamRequest {
-        body: request::count_tokens_body(body, &upstream_model),
+        body: request::count_tokens_body(body, &upstream_model, &provider),
         path: Some("/v1/messages/count_tokens".to_string()),
         client_key: req.client_key.map(str::to_string),
         session_id: req.session_id.to_string(),
