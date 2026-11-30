@@ -335,6 +335,7 @@ mod tests {
                     session_header: None,
                     oauth: None,
                     prompt_cache: crate::domain::config::PromptCachePolicy::Preserve,
+                    code_assist: crate::domain::config::CodeAssistClient::Gemini,
                 },
                 Provider {
                     name: "openai".to_string(),
@@ -347,6 +348,7 @@ mod tests {
                     session_header: None,
                     oauth: None,
                     prompt_cache: crate::domain::config::PromptCachePolicy::Preserve,
+                    code_assist: crate::domain::config::CodeAssistClient::Gemini,
                 },
             ],
             routes: vec![

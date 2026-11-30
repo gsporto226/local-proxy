@@ -119,14 +119,38 @@ providers:
       token_params:
         client_secret: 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
       token_encoding: form
-    # No `/v1/models` on this backend; override in config.yaml as Google
-    # ships new ones.
-    models:
-      - gemini-3-pro-preview
-      - gemini-3-flash-preview
-      - gemini-2.5-pro
-      - gemini-2.5-flash
-      - gemini-2.5-flash-lite
+  # Google One AI plans (Plus/Pro/Ultra) through the Antigravity client;
+  # Google no longer serves personal accounts to the Gemini CLI client.
+  # `local-proxy connect antigravity --account <alias> --oauth` runs the login.
+  # Wire format mirrors router-for-me/CLIProxyAPI (internal/auth/antigravity).
+  - name: antigravity
+    base_url: https://daily-cloudcode-pa.googleapis.com
+    format: gemini
+    code_assist: antigravity
+    headers:
+      # ponytail: pinned client version; bump with Antigravity releases
+      # (CLIProxyAPI reads it from the Antigravity updater manifest).
+      User-Agent: antigravity/hub/2.35.2 (aidev_client; os_type=darwin; arch=arm64; cl=1029311855)
+    oauth:
+      flow: callback
+      authorize_url: https://accounts.google.com/o/oauth2/v2/auth
+      token_url: https://oauth2.googleapis.com/token
+      # Public Antigravity installed-app client.
+      client_id: 1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com
+      scopes:
+        - https://www.googleapis.com/auth/cloud-platform
+        - https://www.googleapis.com/auth/userinfo.email
+        - https://www.googleapis.com/auth/userinfo.profile
+        - https://www.googleapis.com/auth/aicode
+        - https://www.googleapis.com/auth/cclog
+        - https://www.googleapis.com/auth/experimentsandconfigs
+      redirect_uri: http://localhost:51121/oauth-callback
+      authorize_params:
+        access_type: offline
+        prompt: consent
+      token_params:
+        client_secret: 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
+      token_encoding: form
   - name: deepseek
     base_url: https://api.deepseek.com
     format: openai

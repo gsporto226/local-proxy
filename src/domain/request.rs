@@ -330,6 +330,7 @@ mod tests {
             session_header: None,
             oauth: None,
             prompt_cache: crate::domain::config::PromptCachePolicy::Preserve,
+            code_assist: crate::domain::config::CodeAssistClient::Gemini,
         };
         let mut body = json!({"model": "gpt-6-sol", "stream": false});
         prepare_responses_request(&responses, &mut body, Some("medium"), "sess-1");
@@ -371,6 +372,7 @@ mod tests {
                 session_header: None,
                 oauth: None,
                 prompt_cache: crate::domain::config::PromptCachePolicy::Preserve,
+                code_assist: crate::domain::config::CodeAssistClient::Gemini,
             };
             let mut body = json!({"stream": false});
             prepare_responses_request(&provider, &mut body, Some("medium"), "");
@@ -393,6 +395,7 @@ mod tests {
             session_header: None,
             oauth: None,
             prompt_cache: crate::domain::config::PromptCachePolicy::Preserve,
+            code_assist: crate::domain::config::CodeAssistClient::Gemini,
         };
         let body = json!({
             "model": "claude/haiku-5.5",
@@ -487,6 +490,7 @@ mod tests {
             session_header: None,
             oauth: None,
             prompt_cache: crate::domain::config::PromptCachePolicy::Preserve,
+            code_assist: crate::domain::config::CodeAssistClient::Gemini,
         };
 
         let prepared = prepare_upstream_body(
