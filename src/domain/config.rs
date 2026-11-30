@@ -184,16 +184,22 @@ pub struct Provider {
     pub prompt_cache: PromptCachePolicy,
 }
 
+/// Whether `format` and `base_url` address the native Anthropic API.
+///
+/// Anthropic accepts the client's `thinking`, `output_config` and
+/// `context_management` fields; compatible hosts reject the whole body with
+/// "Extra inputs are not permitted", so those fields are stripped for them.
+#[must_use]
+pub fn is_native_anthropic(format: ProviderFormat, base_url: &str) -> bool {
+    format == ProviderFormat::Anthropic && host_matches(base_url, "anthropic.com")
+}
+
 impl Provider {
     /// Whether this is Anthropic's own API, as opposed to an
     /// Anthropic-compatible host (Kimi, GLM, a gateway).
-    ///
-    /// Anthropic accepts the client's `thinking`, `output_config` and
-    /// `context_management` fields; compatible hosts reject the whole body with
-    /// "Extra inputs are not permitted", so those fields are stripped for them.
     #[must_use]
     pub fn is_native_anthropic(&self) -> bool {
-        self.format == ProviderFormat::Anthropic && host_matches(&self.base_url, "anthropic.com")
+        is_native_anthropic(self.format, &self.base_url)
     }
 
     /// Whether this provider is configured to send Claude Code's identity
