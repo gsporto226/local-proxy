@@ -10,6 +10,7 @@ use futures_util::StreamExt as _;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::domain::account::{AuthEntry, AuthMap, OAuthTokens};
 use crate::domain::config::{Config, OAuthProvider, Provider, ProviderFormat};
@@ -39,6 +40,154 @@ fn positive_tokens(value: &Value) -> Option<u64> {
 /// Client version sent to the Codex `/models` endpoint, which hides models
 /// newer than the client. High on purpose so every model is listed.
 const CODEX_CLIENT_VERSION: &str = "99.0.0";
+
+/// Add the Antigravity agent envelope fields to a Code Assist body
+/// (`CLIProxyAPI` `geminiToAntigravityDocForAuth`). Safety settings are
+/// dropped: Antigravity rejects them.
+fn antigravity_envelope(body: &mut Value, session_id: &str) {
+    // Without a client session, key on the first user turn (as CLIProxyAPI
+    // does): one shared id lets conversations evict each other's cache.
+    let session = if session_id.is_empty() {
+        let first = body
+            .pointer("/request/contents")
+            .and_then(Value::as_array)
+            .and_then(|c| c.iter().find(|m| m["role"] == "user"))
+            .map(|m| m["parts"].to_string())
+            .unwrap_or_default();
+        let digest = Sha256::digest(first.as_bytes());
+        format!(
+            "local-proxy-{:x}",
+            u64::from_be_bytes(digest[..8].try_into().unwrap_or_default())
+        )
+    } else {
+        session_id.to_string()
+    };
+    // Stable per session, like Antigravity's cascade/trajectory ids.
+    let derive = |salt: &str| {
+        let digest = Sha256::digest(format!("{salt}\0{session}").as_bytes());
+        let mut bytes = [0_u8; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        uuid::Builder::from_random_bytes(bytes)
+            .into_uuid()
+            .to_string()
+    };
+    let claude = body["model"]
+        .as_str()
+        .is_some_and(|m| m.starts_with("claude"));
+    let cascade = derive("cascade");
+    let trajectory = derive("trajectory");
+    let Some(request) = body.get_mut("request").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let step = request
+        .get("contents")
+        .and_then(Value::as_array)
+        .map_or(0, |c| {
+            c.iter()
+                .filter(|m| m["role"] == "user")
+                .count()
+                .saturating_sub(1)
+        });
+    request.remove("safetySettings");
+    if let Some(system) = request.get_mut("systemInstruction") {
+        system["role"] = json!("user");
+    }
+    // Tools keep `parametersJsonSchema`: `parameters` is Google's OpenAPI
+    // subset and rejects Claude Code's `$schema`/`exclusiveMinimum`.
+    // Antigravity's Claude models need the output cap (above any thinking
+    // budget) and validated tool calls; Gemini models take neither.
+    if claude {
+        if let Some(config) = request
+            .get_mut("toolConfig")
+            .and_then(|t| t.get_mut("functionCallingConfig"))
+        {
+            if config["mode"] != "NONE" {
+                config["mode"] = json!("VALIDATED");
+            }
+        } else if request.contains_key("tools") {
+            request.insert(
+                "toolConfig".into(),
+                json!({"functionCallingConfig": {"mode": "VALIDATED"}}),
+            );
+        }
+    }
+    if let Some(generation) = request
+        .get_mut("generationConfig")
+        .and_then(Value::as_object_mut)
+    {
+        if !claude {
+            generation.remove("maxOutputTokens");
+        }
+        if generation
+            .get("thinkingConfig")
+            .and_then(Value::as_object)
+            .is_some_and(|t| t.len() == 1)
+        {
+            generation.remove("thinkingConfig");
+        }
+    }
+    // ponytail: no `model_enum` label (needs the discovery response kept per
+    // model); add it if Google starts requiring it.
+    request.insert(
+        "labels".into(),
+        json!({
+            "cascade_id": cascade,
+            "last_step_index": step.to_string(),
+            "request_id": format!("{trajectory}-{step}"),
+            "root_cascade_id": cascade,
+            "trajectory_id": trajectory,
+            "used_claude": claude.to_string(),
+            "used_claude_conservative": "false",
+            "used_non_gemini_model": claude.to_string(),
+        }),
+    );
+    request.insert("sessionId".into(), json!(session));
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    body["userAgent"] = json!("antigravity");
+    body["requestType"] = json!("agent");
+    body["requestId"] = json!(format!(
+        "agent/{cascade}/{millis}/{trajectory}/{}",
+        step + 1
+    ));
+}
+
+/// Model ids (the keys of `models`) from Antigravity `fetchAvailableModels`.
+fn available_models(body: &Value) -> Vec<DiscoveredModel> {
+    let mut ids: Vec<String> = body
+        .get("models")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|m| m.keys().cloned())
+        .collect();
+    ids.sort_unstable();
+    ids.into_iter()
+        .map(|id| DiscoveredModel {
+            id,
+            context_window: None,
+        })
+        .collect()
+}
+
+/// Distinct `modelId`s from a Code Assist `retrieveUserQuota` response.
+fn quota_models(body: &Value) -> Vec<DiscoveredModel> {
+    let mut ids: Vec<String> = body
+        .get("buckets")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|b| b.get("modelId")?.as_str().map(str::to_string))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.into_iter()
+        .map(|id| DiscoveredModel {
+            id,
+            context_window: None,
+        })
+        .collect()
+}
 
 fn discovered_models(body: &Value) -> Vec<DiscoveredModel> {
     // `data[].id` for OpenAI/Anthropic; `models[].slug` for the Codex backend.
@@ -187,6 +336,7 @@ impl HttpUpstreamConnector {
             passthrough,
             headers: provider.headers.clone(),
             session_header: provider.session_header.clone(),
+            code_assist: provider.code_assist,
             http,
             credentials: self.credentials.clone(),
             oauth: self.oauth.clone(),
@@ -440,6 +590,7 @@ pub struct ProviderClient {
     passthrough: bool,
     headers: std::collections::HashMap<String, String>,
     session_header: Option<String>,
+    code_assist: crate::domain::config::CodeAssistClient,
     http: reqwest::Client,
     credentials: Arc<dyn CredentialStore>,
     oauth: Arc<dyn OAuthClient>,
@@ -683,29 +834,29 @@ impl ProviderClient {
         if let Some(project) = self.oauth_account().await {
             return Some(project);
         }
-        let metadata = serde_json::json!({
-            "ideType": "IDE_UNSPECIFIED",
-            "platform": "PLATFORM_UNSPECIFIED",
-            "pluginType": "GEMINI",
-        });
-        let call = |method: &str, body: Value| {
-            self.http
-                .post(format!("{}/v1internal:{method}", self.base_url))
-                .bearer_auth(access)
-                .json(&body)
-                .timeout(Duration::from_secs(30))
-                .send()
+        let antigravity = self.code_assist == crate::domain::config::CodeAssistClient::Antigravity;
+        let metadata = if antigravity {
+            serde_json::json!({"ideType": "ANTIGRAVITY"})
+        } else {
+            serde_json::json!({
+                "ideType": "IDE_UNSPECIFIED",
+                "platform": "PLATFORM_UNSPECIFIED",
+                "pluginType": "GEMINI",
+            })
         };
+        let call = |method: &str, body: Value| self.code_assist_post(method, access, &body);
         let loaded: Value = call("loadCodeAssist", serde_json::json!({"metadata": metadata}))
             .await
             .ok()?
             .json()
             .await
             .ok()?;
-        let mut project = loaded
-            .get("cloudaicompanionProject")
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        // A bare id, or `{id}` on some tiers.
+        let mut project = loaded.get("cloudaicompanionProject").and_then(|p| {
+            p.as_str()
+                .or_else(|| p.get("id")?.as_str())
+                .map(str::to_string)
+        });
         if project.is_none() || loaded.get("currentTier").is_none() {
             let tier = loaded
                 .get("allowedTiers")
@@ -722,15 +873,15 @@ impl ProviderClient {
             // ponytail: fixed 10 x 2s poll of the onboarding operation; make
             // it configurable if real onboarding ever takes longer.
             for _ in 0..10 {
-                let op: Value = call(
-                    "onboardUser",
-                    serde_json::json!({"tierId": tier, "metadata": metadata}),
-                )
-                .await
-                .ok()?
-                .json()
-                .await
-                .ok()?;
+                let body = if antigravity {
+                    serde_json::json!({"tier_id": tier, "metadata": {
+                        "ide_type": "ANTIGRAVITY",
+                        "ide_name": "antigravity",
+                    }})
+                } else {
+                    serde_json::json!({"tierId": tier, "metadata": metadata})
+                };
+                let op: Value = call("onboardUser", body).await.ok()?.json().await.ok()?;
                 if op.get("done").and_then(Value::as_bool) == Some(true) {
                     project = op
                         .pointer("/response/cloudaicompanionProject/id")
@@ -747,6 +898,59 @@ impl ProviderClient {
             state.lock().await.tokens.account_id = Some(project.clone());
         }
         Some(project)
+    }
+
+    /// POST a Code Assist `v1internal` method with the provider's headers
+    /// (Antigravity is identified by its `User-Agent`).
+    fn code_assist_post(
+        &self,
+        method: &str,
+        access: &str,
+        body: &Value,
+    ) -> impl std::future::Future<Output = reqwest::Result<reqwest::Response>> {
+        let req = self
+            .http
+            .post(format!("{}/v1internal:{method}", self.base_url))
+            .bearer_auth(access)
+            .json(body)
+            .timeout(Duration::from_secs(30));
+        self.oauth_headers
+            .iter()
+            .chain(&self.headers)
+            .fold(req, |r, (k, v)| r.header(k.as_str(), v.as_str()))
+            .send()
+    }
+
+    /// Model IDs the account can call: Antigravity's `fetchAvailableModels`,
+    /// else Gemini CLI's `retrieveUserQuota` buckets. Empty on any failure.
+    async fn code_assist_models(&self, access: &str) -> Vec<DiscoveredModel> {
+        let Some(project) = self.code_assist_project(access).await else {
+            return Vec::new();
+        };
+        let method = if self.code_assist == crate::domain::config::CodeAssistClient::Antigravity {
+            "fetchAvailableModels"
+        } else {
+            "retrieveUserQuota"
+        };
+        let body: Value = match self
+            .code_assist_post(method, access, &serde_json::json!({ "project": project }))
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => resp.json().await.unwrap_or(Value::Null),
+            Ok(resp) => {
+                tracing::warn!(target: crate::LOG_TARGET, provider = %self.name, status = %resp.status(), "model discovery failed");
+                return Vec::new();
+            }
+            Err(e) => {
+                tracing::warn!(target: crate::LOG_TARGET, provider = %self.name, error = %e, "model discovery failed");
+                return Vec::new();
+            }
+        };
+        if self.code_assist == crate::domain::config::CodeAssistClient::Antigravity {
+            available_models(&body)
+        } else {
+            quota_models(&body)
+        }
     }
 
     /// Insert the provider's OAuth-only headers (beta flags, app identity).
@@ -833,6 +1037,13 @@ impl ProviderClient {
             if self.format == ProviderFormat::Gemini {
                 if let Some(project) = self.code_assist_project(access).await {
                     body["project"] = Value::String(project);
+                }
+                if self.code_assist == crate::domain::config::CodeAssistClient::Antigravity {
+                    antigravity_envelope(&mut body, &session_id);
+                    headers.insert(
+                        reqwest::header::ACCEPT,
+                        HeaderValue::from_static("text/event-stream"),
+                    );
                 }
             }
             if self.format == ProviderFormat::Anthropic {
@@ -921,6 +1132,13 @@ impl ProviderClient {
         let api_key = self.configured_key();
         if oauth_access.is_none() && api_key.is_none() {
             return Vec::new();
+        }
+        // Code Assist has no models listing; the account's quota buckets name
+        // the models its tier (free, Google AI Pro/Ultra) can call.
+        if self.format == ProviderFormat::Gemini {
+            if let Some(access) = oauth_access {
+                return self.code_assist_models(&access).await;
+            }
         }
         // The ChatGPT (Codex) backend has no `/v1/models`; its catalog lives at
         // `/models` and filters by client version.
@@ -1127,6 +1345,7 @@ mod tests {
             auto_model: None,
             headers: std::collections::HashMap::new(),
             session_header: None,
+            code_assist: crate::domain::config::CodeAssistClient::default(),
             oauth: None,
             prompt_cache: crate::domain::config::PromptCachePolicy::Preserve,
         }
@@ -1724,6 +1943,89 @@ mod tests {
             catalog_context(&Value::Null, "opencode-go", "new-model"),
             None
         );
+    }
+
+    #[test]
+    fn antigravity_envelope_matches_cliproxyapi_shape() {
+        let mut body = json!({"model": "gemini-4-argon-high", "request": {
+            "contents": [{"role": "user", "parts": [{"text": "a"}]},
+                         {"role": "model", "parts": [{"text": "b"}]},
+                         {"role": "user", "parts": [{"text": "c"}]}],
+            "systemInstruction": {"parts": [{"text": "s"}]},
+            "tools": [{"functionDeclarations": [{"name": "t", "parametersJsonSchema": {"type": "object"}}]}],
+            "generationConfig": {"maxOutputTokens": 9, "thinkingConfig": {"includeThoughts": true}},
+            "safetySettings": [],
+        }});
+        antigravity_envelope(&mut body, "sess");
+        let r = &body["request"];
+        assert_eq!(body["requestType"], "agent");
+        assert_eq!(body["userAgent"], "antigravity");
+        assert_eq!(r["sessionId"], "sess");
+        assert_eq!(r["systemInstruction"]["role"], "user");
+        assert_eq!(
+            r["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"]["type"],
+            "object"
+        );
+        assert!(r.get("safetySettings").is_none());
+        assert_eq!(r["generationConfig"], json!({}));
+        assert_eq!(r["labels"]["last_step_index"], "1");
+        let cascade = r["labels"]["cascade_id"].as_str().unwrap();
+        let id = body["requestId"].as_str().unwrap();
+        assert!(id.starts_with(&format!("agent/{cascade}/")) && id.ends_with("/2"));
+        // Stable across turns of one session.
+        let mut again = json!({"request": {"contents": []}});
+        antigravity_envelope(&mut again, "sess");
+        assert_eq!(again["request"]["labels"]["cascade_id"], cascade);
+    }
+
+    #[test]
+    fn antigravity_envelope_keeps_claude_output_cap_and_validates_tools() {
+        let mut body = json!({"model": "claude-opus-5-5-high", "request": {
+            "contents": [{"role": "user", "parts": [{"text": "a"}]}],
+            "tools": [{"functionDeclarations": [{"name": "t"}]}],
+            "generationConfig": {"maxOutputTokens": 9},
+        }});
+        antigravity_envelope(&mut body, "s");
+        let r = &body["request"];
+        assert_eq!(r["generationConfig"]["maxOutputTokens"], 9);
+        assert_eq!(
+            r["toolConfig"]["functionCallingConfig"]["mode"],
+            "VALIDATED"
+        );
+        assert_eq!(r["labels"]["used_claude"], "true");
+    }
+
+    #[test]
+    fn antigravity_session_without_client_id_follows_first_user_turn() {
+        let convo = |first: &str, last: &str| {
+            let mut body = json!({"request": {"contents": [
+                {"role": "user", "parts": [{"text": first}]},
+                {"role": "model", "parts": [{"text": "x"}]},
+                {"role": "user", "parts": [{"text": last}]}]}});
+            antigravity_envelope(&mut body, "");
+            body["request"]["sessionId"].as_str().unwrap().to_string()
+        };
+        assert_eq!(convo("a", "1"), convo("a", "2"));
+        assert_ne!(convo("a", "1"), convo("b", "1"));
+    }
+
+    #[test]
+    fn available_models_reads_model_keys() {
+        let body = json!({"models": {"gemini-4-argon-high": {}, "gemini-3-flash": {}}});
+        let ids: Vec<_> = available_models(&body).into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["gemini-3-flash", "gemini-4-argon-high"]);
+    }
+
+    #[test]
+    fn quota_models_dedupes_bucket_model_ids() {
+        let body = json!({"buckets": [
+            {"modelId": "gemini-3-flash", "tokenType": "REQUESTS"},
+            {"modelId": "gemini-3.1-pro-preview", "tokenType": "REQUESTS"},
+            {"modelId": "gemini-3-flash", "tokenType": "TOKENS"},
+            {"tokenType": "REQUESTS"}
+        ]});
+        let ids: Vec<_> = quota_models(&body).into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["gemini-3-flash", "gemini-3.1-pro-preview"]);
     }
 
     #[test]

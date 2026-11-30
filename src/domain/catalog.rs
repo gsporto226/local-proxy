@@ -115,11 +115,8 @@ defaults:
         assert!(!config.providers.is_empty());
         assert!(config.providers.iter().any(|p| p.name == "opencode-go"));
         assert!(config.providers.iter().any(|p| p.name == "anthropic"));
-        // Models are discovered live; only backends without `/v1/models` pin them.
-        assert!(config
-            .providers
-            .iter()
-            .all(|p| p.models.is_empty() == (p.name != "gemini")));
+        // Models are discovered live; none are pinned.
+        assert!(config.providers.iter().all(|p| p.models.is_empty()));
         assert!(
             config.defaults.provider.is_empty(),
             "catalog defaults.provider should be empty"

@@ -39,6 +39,19 @@ pub enum ProviderFormat {
     Gemini,
 }
 
+/// Which Google client a `gemini`-format provider presents itself as on the
+/// Code Assist backend. Google gates personal accounts by client.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CodeAssistClient {
+    /// Gemini CLI (`pluginType: GEMINI`).
+    #[default]
+    Gemini,
+    /// Antigravity (`ideType: ANTIGRAVITY`), which Google now requires for
+    /// personal Google One AI plans.
+    Antigravity,
+}
+
 /// Optional cache breakpoints added to Anthropic requests without client markers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -182,6 +195,8 @@ pub struct Provider {
     pub oauth: Option<OAuthProvider>,
     /// Optional Anthropic cache policy. Existing client markers always win.
     pub prompt_cache: PromptCachePolicy,
+    /// Code Assist client identity, for `gemini`-format providers.
+    pub code_assist: CodeAssistClient,
 }
 
 /// Whether `format` and `base_url` address the native Anthropic API.

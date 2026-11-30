@@ -136,8 +136,21 @@ fn vault_identity(path: &Path, overridden: bool) -> Result<String, AuthError> {
 
 fn db_key(path: &Path) -> Result<String, AuthError> {
     let overridden = std::env::var_os("LOCAL_PROXY_CONFIG_DIR").is_some_and(|v| !v.is_empty());
-    let entry = keyring::Entry::new(VAULT_SERVICE, &vault_identity(path, overridden)?)
-        .map_err(AuthError::Vault)?;
+    if overridden {
+        // Stores created before the shared key keep their per-path entry.
+        let own = keyring::Entry::new(VAULT_SERVICE, &vault_identity(path, true)?)
+            .map_err(AuthError::Vault)?;
+        match own.get_password() {
+            Ok(key) => return Ok(key),
+            Err(keyring::Error::NoEntry) => {}
+            Err(source) => return Err(AuthError::Vault(source)),
+        }
+    }
+    // Every overridden dir shares one entry, never the real store's: a
+    // per-path entry leaked one vault credential per test run until the
+    // Windows vault filled up (error 8).
+    let identity = if overridden { "override" } else { "default" };
+    let entry = keyring::Entry::new(VAULT_SERVICE, identity).map_err(AuthError::Vault)?;
     match entry.get_password() {
         Ok(key) => return Ok(key),
         Err(keyring::Error::NoEntry) => {}

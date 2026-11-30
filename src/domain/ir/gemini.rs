@@ -270,7 +270,8 @@ impl Decoder {
                 input: n("promptTokenCount"),
                 output: n("candidatesTokenCount") + reasoning,
                 reasoning,
-                cache_read: meta.get("cachedContentTokenCount").and_then(Value::as_u64),
+                // Gemini omits the field on a miss; usage present means 0 cached.
+                cache_read: Some(n("cachedContentTokenCount")),
                 ..TokenUsage::default()
             });
         }
@@ -371,6 +372,8 @@ mod tests {
         assert_eq!(resp.stop, StopReason::ToolUse);
         assert_eq!(resp.usage.input, 10);
         assert_eq!(resp.usage.output, 5);
+        // No `cachedContentTokenCount` is a reported miss, not "unreported".
+        assert_eq!(resp.usage.cache_read, Some(0));
         assert!(matches!(&resp.content[0], Part::Reasoning { text, .. } if text == "hmm"));
         assert_eq!(resp.content[1], Part::Text("ok".into()));
         assert!(
