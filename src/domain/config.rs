@@ -195,6 +195,18 @@ impl Provider {
     pub fn is_native_anthropic(&self) -> bool {
         self.format == ProviderFormat::Anthropic && host_matches(&self.base_url, "anthropic.com")
     }
+
+    /// Whether this provider is configured to send Claude Code's identity
+    /// (`oauth.identity`).
+    ///
+    /// Such a provider impersonates the CLI on purpose, so uncloaking leaves
+    /// its request untouched: the identity and billing block are wanted there.
+    #[must_use]
+    pub fn keeps_claude_identity(&self) -> bool {
+        self.oauth
+            .as_ref()
+            .is_some_and(|oauth| oauth.identity.is_some())
+    }
 }
 
 /// Whether `url`'s host is `domain` or a subdomain of it.
