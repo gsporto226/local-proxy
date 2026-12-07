@@ -520,7 +520,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_account_is_kept_until_it_is_the_last() {
+    fn removing_selected_account_hands_selection_over() {
         let _guard = crate::TEST_STATE_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         std::env::set_var("LOCAL_PROXY_CONFIG_DIR", dir.path());
@@ -532,13 +532,15 @@ mod tests {
         save_api_key(&ports, "p", "personal", "k2").unwrap();
         assert_eq!(selected().as_deref(), Some("work"));
 
-        let err = disconnect_provider(&ports, "p", "work").unwrap_err();
-        assert!(err.to_string().contains("selecionada"), "{err}");
+        // Removing the selected account selects a remaining one.
+        save_api_key(&ports, "p", "extra", "k3").unwrap();
+        disconnect_provider(&ports, "p", "work").unwrap();
+        assert_eq!(selected().as_deref(), Some("extra"));
         let err = set_default_account(&ports, "p", "ghost").unwrap_err();
         assert!(err.to_string().contains("nao encontrada"), "{err}");
 
         set_default_account(&ports, "p", "personal").unwrap();
-        disconnect_provider(&ports, "p", "work").unwrap();
+        disconnect_provider(&ports, "p", "extra").unwrap();
         // The last account can go, and takes the selection with it.
         disconnect_provider(&ports, "p", "personal").unwrap();
         assert_eq!(selected(), None);

@@ -24,17 +24,6 @@ pub enum CredentialError {
         /// Account alias.
         alias: String,
     },
-    /// The selected account cannot be removed while the provider has others.
-    #[error(
-        "conta '{alias}' e a selecionada do provider '{provider}'; selecione outra com \
-         `local-proxy account {provider}/<alias>` antes de remove-la"
-    )]
-    SelectedAccount {
-        /// Provider name.
-        provider: String,
-        /// Account alias.
-        alias: String,
-    },
     /// The backing store (vault, database, legacy file) failed.
     #[error("{0}")]
     Backend(String),

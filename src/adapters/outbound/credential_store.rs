@@ -85,14 +85,6 @@ enum AuthError {
         /// Account alias.
         alias: String,
     },
-    /// The selected account cannot be removed while others remain.
-    #[error("selected account")]
-    SelectedAccount {
-        /// Provider name.
-        provider: String,
-        /// Account alias.
-        alias: String,
-    },
     /// The platform has no supported OS vault integration.
     #[cfg_attr(any(target_os = "windows", target_os = "linux"), allow(dead_code))]
     #[error("an OS credential vault is required on this platform")]
@@ -299,9 +291,6 @@ impl From<AuthError> for CredentialError {
             AuthError::InvalidAlias => Self::InvalidAlias,
             AuthError::Exists { provider, alias } => Self::Exists { provider, alias },
             AuthError::NotFound { provider, alias } => Self::NotFound { provider, alias },
-            AuthError::SelectedAccount { provider, alias } => {
-                Self::SelectedAccount { provider, alias }
-            }
             other => Self::Backend(other.to_string()),
         }
     }
@@ -476,9 +465,10 @@ fn swap_oauth_for(
     })
 }
 
-/// Remove one provider/account pair, returning whether it existed. The
-/// selected account can only go when it is the provider's last one, so a
-/// provider with accounts always has a selection.
+/// Remove one provider/account pair, returning whether it existed. Removing
+/// the selected account hands the selection to a remaining one, so a
+/// provider with accounts always has a selection. Sessions pinned to the
+/// removed account fall back to the selection on their next request.
 fn remove_account(provider: &str, alias: &str) -> Result<bool, AuthError> {
     with_db(|conn| {
         let tx = conn
@@ -491,12 +481,6 @@ fn remove_account(provider: &str, alias: &str) -> Result<bool, AuthError> {
                 |row| row.get(0),
             )
             .map_err(AuthError::Database)?;
-        if siblings > 0 && selected_in(&tx, provider)?.as_deref() == Some(alias) {
-            return Err(AuthError::SelectedAccount {
-                provider: provider.to_string(),
-                alias: alias.to_string(),
-            });
-        }
         let removed = tx
             .execute(
                 "DELETE FROM accounts WHERE provider=?1 AND alias=?2",
@@ -509,6 +493,13 @@ fn remove_account(provider: &str, alias: &str) -> Result<bool, AuthError> {
         if siblings == 0 {
             tx.execute("DELETE FROM selected WHERE provider=?1", [provider])
                 .map_err(AuthError::Database)?;
+        } else if selected_in(&tx, provider)?.as_deref() == Some(alias) {
+            tx.execute(
+                "UPDATE selected SET alias=(SELECT MIN(alias) FROM accounts WHERE provider=?1)
+                 WHERE provider=?1",
+                [provider],
+            )
+            .map_err(AuthError::Database)?;
         }
         bump_revision(&tx)?;
         tx.commit().map_err(AuthError::Database)?;
