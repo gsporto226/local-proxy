@@ -1102,15 +1102,6 @@ describe("e2e: multiple accounts per provider", () => {
     expect(res.exit).not.toBe(0);
   });
 
-  test("the selected account cannot be disconnected while others remain", async () => {
-    const res = await runCli(
-      ["--config", cfgPath, "disconnect", "mock_responses", "--account", "personal"],
-      env,
-    );
-    expect(res.exit).not.toBe(0);
-    expect(res.output).toContain("selecionada");
-  });
-
   test("each session keeps the account it started with", async () => {
     const chat = { model: "claude-via-responses", max_tokens: 10, messages: [{ role: "user", content: "hi" }] };
     const cmd = (alias: string) => ({

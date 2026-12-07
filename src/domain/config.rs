@@ -618,14 +618,12 @@ mod tests {
             assert!(!provider(compatible).is_native_anthropic(), "{compatible}");
         }
         // a non-Anthropic-format provider is never native
-        assert!(
-            !Provider {
-                base_url: "https://api.anthropic.com".to_string(),
-                format: ProviderFormat::Openai,
-                ..Provider::default()
-            }
-            .is_native_anthropic()
-        );
+        assert!(!Provider {
+            base_url: "https://api.anthropic.com".to_string(),
+            format: ProviderFormat::Openai,
+            ..Provider::default()
+        }
+        .is_native_anthropic());
     }
 
     #[test]

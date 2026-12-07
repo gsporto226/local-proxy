@@ -303,7 +303,9 @@ fn target(
             "auto-router chose tier model"
         );
     }
-    let client_model = auto.as_ref().map_or(client_model, |c| Some(c.model.as_str()));
+    let client_model = auto
+        .as_ref()
+        .map_or(client_model, |c| Some(c.model.as_str()));
     let (provider, upstream_model, reasoning_effort) = resolve_model(state, client_model)?;
     tracing::info!(
         target: crate::LOG_TARGET,
@@ -351,8 +353,7 @@ pub async fn handle_count_tokens(app: &AppState, req: ChatRequest<'_>) -> Result
         &body,
         req.account_alias,
         req.endpoint,
-    )
-    else {
+    ) else {
         return Ok(estimate);
     };
     if provider.format != ProviderFormat::Anthropic {
