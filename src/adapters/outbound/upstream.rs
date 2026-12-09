@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::domain::account::{AuthEntry, AuthMap, OAuthTokens};
 use crate::domain::config::{Config, OAuthProvider, Provider, ProviderFormat};
-use crate::domain::oauth::{now_ms, REFRESH_LEEWAY_MS};
+use crate::domain::oauth::{now_ms, OAuthError, REFRESH_LEASE_MS, REFRESH_LEEWAY_MS};
 use crate::domain::sse::StreamError;
 use crate::domain::stats::{AccountUsage, UsageWindow};
 use crate::ports::{
@@ -311,6 +311,7 @@ impl HttpUpstreamConnector {
                 Some(Arc::new(tokio::sync::Mutex::new(OAuthState {
                     tokens: tokens.clone(),
                     config: config.clone(),
+                    dead_refresh: None,
                 })))
             }
             _ => None,
@@ -448,6 +449,12 @@ impl UpstreamConnector for HttpUpstreamConnector {
 struct OAuthState {
     tokens: OAuthTokens,
     config: OAuthProvider,
+    /// A refresh token the server rejected; not retried.
+    dead_refresh: Option<String>,
+}
+
+fn expiring(tokens: &OAuthTokens) -> bool {
+    tokens.expires <= now_ms() + REFRESH_LEEWAY_MS
 }
 
 #[derive(Deserialize)]
@@ -747,10 +754,11 @@ impl ProviderClient {
     }
 
     /// Current OAuth access token, refreshing first when it is at or inside
-    /// [`REFRESH_LEEWAY_MS`] of expiry. Refreshes are serialized per provider
-    /// by the shared state mutex, so concurrent requests refresh once. A
-    /// failed refresh keeps the current token; the upstream answers 401 if it
-    /// is truly expired.
+    /// [`REFRESH_LEEWAY_MS`] of expiry. Refresh tokens rotate, so spending one
+    /// twice kills the account: the per-client mutex serializes this process,
+    /// and a lease in the credential store serializes every process (and every
+    /// client rebuilt for the same account). A refresh token the server
+    /// rejected with `invalid_grant` is not retried; reconnecting replaces it.
     async fn oauth_access(&self) -> Option<String> {
         let Some(state) = &self.oauth_state else {
             return self
@@ -761,56 +769,95 @@ impl ProviderClient {
                 .filter(|a| !a.is_empty());
         };
         let mut guard = state.lock().await;
-        let expiring = |t: &OAuthTokens| t.expires <= now_ms() + REFRESH_LEEWAY_MS;
         if expiring(&guard.tokens) {
-            // Other processes (CLI, other proxies) share this account. If one
-            // already rotated the refresh token, adopt its tokens instead of
-            // spending ours. The store lock is not held across the network
-            // call; `swap_oauth` compares-and-swaps after it instead.
-            if let Ok(Some(AuthEntry::OAuth(stored))) =
-                self.credentials.get(&self.name, &self.alias)
-            {
-                if stored.refresh != guard.tokens.refresh {
-                    guard.tokens = stored;
-                }
-            }
+            self.adopt_stored(&mut guard);
         }
-        if expiring(&guard.tokens) {
-            tracing::info!(target: crate::LOG_TARGET, provider = %self.name, "refreshing oauth token");
-            match self.oauth.refresh(&guard.config, &guard.tokens).await {
-                Ok(fresh) => {
-                    let used = guard.tokens.refresh.clone();
-                    guard.tokens =
-                        match self
-                            .credentials
-                            .swap_oauth(&self.name, &self.alias, &used, &fresh)
-                        {
-                            Ok(None) => fresh,
-                            Ok(Some(stored)) => stored,
-                            Err(e) => {
-                                tracing::warn!(
-                                    target: crate::LOG_TARGET,
-                                    provider = %self.name,
-                                    error = %e,
-                                    "failed to persist refreshed oauth token"
-                                );
-                                fresh
-                            }
-                        };
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        target: crate::LOG_TARGET,
-                        provider = %self.name,
-                        error = %e,
-                        "oauth refresh failed; using current token"
-                    );
-                }
-            }
+        if expiring(&guard.tokens) && guard.dead_refresh.as_ref() != Some(&guard.tokens.refresh) {
+            self.refresh_leased(&mut guard).await;
         }
         let access = guard.tokens.access.clone();
         drop(guard);
         (!access.is_empty()).then_some(access)
+    }
+
+    /// Adopt the stored tokens when another client already rotated ours.
+    fn adopt_stored(&self, state: &mut OAuthState) {
+        if let Ok(Some(AuthEntry::OAuth(stored))) = self.credentials.get(&self.name, &self.alias) {
+            if stored.refresh != state.tokens.refresh {
+                state.tokens = stored;
+            }
+        }
+    }
+
+    /// Refresh under the store lease: wait while another holder refreshes and
+    /// adopt its result; refresh only if the tokens still expire once leased.
+    async fn refresh_leased(&self, state: &mut OAuthState) {
+        let holder = format!("{}-{:p}", std::process::id(), std::ptr::from_ref(&*state));
+        let deadline = now_ms() + REFRESH_LEASE_MS;
+        // ponytail: 250ms polling; fine for a few processes per store.
+        loop {
+            match self
+                .credentials
+                .lease_refresh(&self.name, &self.alias, &holder, REFRESH_LEASE_MS)
+            {
+                Ok(false) if now_ms() < deadline => {}
+                // Leased, or store unavailable / stuck lease: refresh anyway.
+                _ => break,
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            self.adopt_stored(state);
+            if !expiring(&state.tokens) {
+                return;
+            }
+        }
+        self.adopt_stored(state);
+        if expiring(&state.tokens) {
+            self.refresh_now(state).await;
+        }
+        let _ = self
+            .credentials
+            .release_refresh(&self.name, &self.alias, &holder);
+    }
+
+    async fn refresh_now(&self, state: &mut OAuthState) {
+        tracing::info!(target: crate::LOG_TARGET, provider = %self.name, alias = %self.alias, "refreshing oauth token");
+        match self.oauth.refresh(&state.config, &state.tokens).await {
+            Ok(fresh) => {
+                let used = state.tokens.refresh.clone();
+                state.tokens =
+                    match self
+                        .credentials
+                        .swap_oauth(&self.name, &self.alias, &used, &fresh)
+                    {
+                        Ok(None) => fresh,
+                        Ok(Some(stored)) => stored,
+                        Err(e) => {
+                            tracing::warn!(
+                                target: crate::LOG_TARGET,
+                                provider = %self.name,
+                                alias = %self.alias,
+                                error = %e,
+                                "failed to persist refreshed oauth token"
+                            );
+                            fresh
+                        }
+                    };
+            }
+            Err(e) => {
+                let dead = matches!(&e, OAuthError::Request { detail, .. } if detail.contains("invalid_grant"));
+                if dead {
+                    state.dead_refresh = Some(state.tokens.refresh.clone());
+                }
+                tracing::warn!(
+                    target: crate::LOG_TARGET,
+                    provider = %self.name,
+                    alias = %self.alias,
+                    error = %e,
+                    "oauth refresh failed; using current token{}",
+                    if dead { "; reconnect with `local-proxy connect <provider> --oauth`" } else { "" }
+                );
+            }
+        }
     }
 
     /// Account id stored with the OAuth tokens, for `oauth.account_id_header`.

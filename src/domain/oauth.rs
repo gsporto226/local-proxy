@@ -14,6 +14,12 @@ use crate::domain::config::OAuthProvider;
 /// Refresh the access token this long before it actually expires.
 pub const REFRESH_LEEWAY_MS: i64 = 60_000;
 
+/// How long a refresh lease is held; longer than the token request timeout.
+pub const REFRESH_LEASE_MS: i64 = 30_000;
+
+/// Timeout of a token endpoint request; shorter than [`REFRESH_LEASE_MS`].
+pub const TOKEN_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// Errors from the OAuth login, exchange, and refresh flows.
 #[derive(Debug, thiserror::Error)]
 pub enum OAuthError {

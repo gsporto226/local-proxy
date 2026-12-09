@@ -70,6 +70,33 @@ pub trait CredentialStore: Send + Sync {
         fresh: &OAuthTokens,
     ) -> Result<Option<OAuthTokens>, CredentialError>;
 
+    /// Take the account's refresh lease for `ttl_ms`, shared by every process
+    /// on this store, so one refresh token is spent once. `true` when
+    /// `holder` now holds it (free, expired, or already `holder`'s).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CredentialError::Backend`] if the store is unavailable.
+    fn lease_refresh(
+        &self,
+        provider: &str,
+        alias: &str,
+        holder: &str,
+        ttl_ms: i64,
+    ) -> Result<bool, CredentialError>;
+
+    /// Release a lease `holder` took with [`Self::lease_refresh`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CredentialError::Backend`] if the store is unavailable.
+    fn release_refresh(
+        &self,
+        provider: &str,
+        alias: &str,
+        holder: &str,
+    ) -> Result<(), CredentialError>;
+
     /// Remove one account, returning whether it existed.
     ///
     /// # Errors

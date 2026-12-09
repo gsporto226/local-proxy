@@ -108,7 +108,9 @@ async fn post_tokens(
     body: &Value,
     current: Option<&OAuthTokens>,
 ) -> Result<OAuthTokens, OAuthError> {
-    let request = http.post(&provider.token_url);
+    let request = http
+        .post(&provider.token_url)
+        .timeout(crate::domain::oauth::TOKEN_REQUEST_TIMEOUT);
     let request = match provider.token_encoding {
         TokenEncoding::Json => request.json(body),
         TokenEncoding::Form => {
