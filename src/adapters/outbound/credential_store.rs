@@ -226,6 +226,13 @@ fn open_db(path: &Path) -> Result<Connection, AuthError> {
            alias TEXT NOT NULL,
            last_used INTEGER NOT NULL,
            PRIMARY KEY(session_id, provider)
+         );
+         CREATE TABLE IF NOT EXISTS refresh_leases (
+           provider TEXT NOT NULL,
+           alias TEXT NOT NULL,
+           holder TEXT NOT NULL,
+           until_ms INTEGER NOT NULL,
+           PRIMARY KEY(provider, alias)
          );",
     )
     .map_err(AuthError::Database)?;
@@ -462,6 +469,40 @@ fn swap_oauth_for(
         .map_err(AuthError::Database)?;
         tx.commit().map_err(AuthError::Database)?;
         Ok(None)
+    })
+}
+
+/// Take or renew the refresh lease of an account; see
+/// [`CredentialStore::lease_refresh`]. One statement, so atomic across processes.
+fn lease_refresh_for(
+    provider: &str,
+    alias: &str,
+    holder: &str,
+    ttl_ms: i64,
+) -> Result<bool, AuthError> {
+    let now = crate::domain::oauth::now_ms();
+    with_db(|conn| {
+        let taken = conn
+            .execute(
+                "INSERT INTO refresh_leases(provider, alias, holder, until_ms) VALUES(?1, ?2, ?3, ?4)
+                 ON CONFLICT(provider, alias) DO UPDATE
+                   SET holder = excluded.holder, until_ms = excluded.until_ms
+                   WHERE refresh_leases.until_ms < ?5 OR refresh_leases.holder = ?3",
+                params![provider, alias, holder, now.saturating_add(ttl_ms), now],
+            )
+            .map_err(AuthError::Database)?;
+        Ok(taken > 0)
+    })
+}
+
+fn release_refresh_for(provider: &str, alias: &str, holder: &str) -> Result<(), AuthError> {
+    with_db(|conn| {
+        conn.execute(
+            "DELETE FROM refresh_leases WHERE provider=?1 AND alias=?2 AND holder=?3",
+            params![provider, alias, holder],
+        )
+        .map_err(AuthError::Database)?;
+        Ok(())
     })
 }
 
@@ -765,6 +806,25 @@ impl CredentialStore for SqlCipherCredentialStore {
         Ok(swap_oauth_for(provider, alias, used_refresh, fresh)?)
     }
 
+    fn lease_refresh(
+        &self,
+        provider: &str,
+        alias: &str,
+        holder: &str,
+        ttl_ms: i64,
+    ) -> Result<bool, CredentialError> {
+        Ok(lease_refresh_for(provider, alias, holder, ttl_ms)?)
+    }
+
+    fn release_refresh(
+        &self,
+        provider: &str,
+        alias: &str,
+        holder: &str,
+    ) -> Result<(), CredentialError> {
+        Ok(release_refresh_for(provider, alias, holder)?)
+    }
+
     fn remove(&self, provider: &str, alias: &str) -> Result<bool, CredentialError> {
         Ok(remove_account(provider, alias)?)
     }
@@ -890,6 +950,44 @@ mod tests {
         assert_eq!(adopted, Some(tokens("r1")));
         let stored = store.get("p", "a").unwrap().unwrap();
         assert_eq!(stored.oauth().unwrap().refresh, "r1");
+
+        std::env::remove_var("LOCAL_PROXY_CONFIG_DIR");
+    }
+
+    #[test]
+    fn refresh_lease_admits_one_holder_until_released_or_expired() {
+        let _guard = crate::TEST_STATE_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("LOCAL_PROXY_CONFIG_DIR", dir.path());
+        let store = SqlCipherCredentialStore;
+
+        assert!(store.lease_refresh("p", "a", "h1", 60_000).unwrap());
+        assert!(
+            !store.lease_refresh("p", "a", "h2", 60_000).unwrap(),
+            "held by h1"
+        );
+        assert!(
+            store.lease_refresh("p", "b", "h2", 60_000).unwrap(),
+            "per account"
+        );
+        assert!(
+            store.lease_refresh("p", "a", "h1", 60_000).unwrap(),
+            "holder renews"
+        );
+        store.release_refresh("p", "a", "h2").unwrap();
+        assert!(
+            !store.lease_refresh("p", "a", "h2", 60_000).unwrap(),
+            "only holder releases"
+        );
+        store.release_refresh("p", "a", "h1").unwrap();
+        assert!(
+            store.lease_refresh("p", "a", "h2", -1).unwrap(),
+            "free after release"
+        );
+        assert!(
+            store.lease_refresh("p", "a", "h3", 60_000).unwrap(),
+            "expired lease is taken"
+        );
 
         std::env::remove_var("LOCAL_PROXY_CONFIG_DIR");
     }
