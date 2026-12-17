@@ -422,7 +422,8 @@ test('publishes status line data for a status line mod', { plugins: [STATUSLINE]
     id: 'local-proxy',
     values: {
       model: 'openai/gpt-x', effort: null, effortSource: null, account: { provider: 'openai', alias: 'work' },
-      contextPercent: 42, rate5h: 12, rateWeek: 40,
+      contextPercent: 42, contextTokens: null, contextWindow: 100,
+      rate5h: 12, rateWeek: 40, rateMonth: null, thinking: null,
     },
   })
 })
