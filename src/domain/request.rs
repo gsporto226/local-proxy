@@ -101,6 +101,21 @@ pub fn prepare_upstream_body(
     Ok(upstream_body)
 }
 
+/// The effort a prepared upstream body carries, as the provider receives it.
+///
+/// Reads `reasoning_effort` (`OpenAI`), `reasoning.effort` (Responses),
+/// `thinkingConfig` (Gemini) or `output_config.effort` (Anthropic); `None`
+/// when the request sends no effort.
+#[must_use]
+pub fn sent_effort(body: &Value) -> Option<String> {
+    let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_string);
+    text(body.pointer("/output_config/effort"))
+        .or_else(|| text(body.get("reasoning_effort")))
+        .or_else(|| text(body.pointer("/reasoning/effort")))
+        .or_else(|| text(body.pointer("/thinkingConfig/thinkingLevel")))
+        .or_else(|| text(body.get("thinking_level")))
+}
+
 /// The reasoning effort an Anthropic request asks for (`output_config.effort`,
 /// as Claude Code sends it), for the `/admin` session stats.
 #[must_use]
@@ -202,6 +217,27 @@ mod tests {
         let body = br#"{"model":"m","output_config":{"effort":"xhigh"},"messages":[]}"#;
         assert_eq!(request_effort(body).as_deref(), Some("xhigh"));
         assert_eq!(request_effort(br#"{"model":"m"}"#), None);
+    }
+
+    #[test]
+    fn sent_effort_reads_each_format_field() {
+        assert_eq!(
+            sent_effort(&json!({"output_config": {"effort": "high"}})).as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            sent_effort(&json!({"reasoning_effort": "low"})).as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            sent_effort(&json!({"reasoning": {"effort": "xhigh"}})).as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(
+            sent_effort(&json!({"thinkingConfig": {"thinkingLevel": "medium"}})).as_deref(),
+            Some("medium")
+        );
+        assert_eq!(sent_effort(&json!({"model": "m"})), None);
     }
 
     #[test]

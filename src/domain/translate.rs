@@ -180,9 +180,18 @@ pub fn parse_usage(value: &Value) -> TokenUsage {
             usage.cache_write = anthropic_write.unwrap_or(0);
             usage.input += usage.cache_read.unwrap_or(0) + usage.cache_write;
         } else {
-            usage.cache_read = ["prompt_tokens_details", "input_tokens_details"]
+            // OpenAI-style details, else opencode's own billing block, which
+            // splits cache reads from 5-minute and 1-hour cache writes.
+            let details = ["prompt_tokens_details", "input_tokens_details"]
                 .iter()
                 .find_map(|k| num(obj.get(*k).and_then(|d| d.get("cached_tokens"))));
+            let opencode = obj.get("opencode").and_then(|o| o.get("tokens"));
+            usage.cache_read =
+                details.or_else(|| opencode.and_then(|tokens| num(tokens.get("cache_read"))));
+            if let Some(tokens) = opencode {
+                usage.cache_write = num(tokens.get("cache_write_5m")).unwrap_or(0)
+                    + num(tokens.get("cache_write_1h")).unwrap_or(0);
+            }
         }
         usage.cost_usd = cost_from_usage(obj);
     }
@@ -434,6 +443,22 @@ mod tests {
         // Anthropic reports no cost -> None (never synthesized).
         let anthro = json!({"input_tokens": 1, "output_tokens": 1});
         assert_eq!(parse_usage(&anthro).cost_usd, None);
+    }
+
+    #[test]
+    fn opencode_cache_block_reports_reads_and_both_write_tiers() {
+        let usage = parse_usage(&json!({
+            "prompt_tokens": 100,
+            "opencode": {"tokens": {"input": 90, "cache_read": 30, "cache_write_5m": 4, "cache_write_1h": 6}}
+        }));
+        assert_eq!(usage.cache_read, Some(30));
+        assert_eq!(usage.cache_write, 10);
+        // The OpenAI-style details win when both are present.
+        let both = parse_usage(&json!({
+            "prompt_tokens_details": {"cached_tokens": 7},
+            "opencode": {"tokens": {"cache_read": 30}}
+        }));
+        assert_eq!(both.cache_read, Some(7));
     }
 
     #[test]
