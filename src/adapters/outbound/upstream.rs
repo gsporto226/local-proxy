@@ -265,10 +265,29 @@ async fn context_catalog() -> Value {
     Value::Null
 }
 
-fn usage_endpoint(provider: &str) -> Option<&'static str> {
+/// How a provider's usage endpoint authenticates.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UsageAuth {
+    /// An OAuth access token (subscription providers).
+    OAuth,
+    /// The stored API key (e.g. `OpenCode` Go).
+    ApiKey,
+}
+
+fn usage_endpoint(provider: &str) -> Option<(&'static str, UsageAuth)> {
     match provider {
-        "chatgpt" => Some("https://chatgpt.com/backend-api/wham/usage"),
-        "claude" => Some("https://api.anthropic.com/api/oauth/usage"),
+        "chatgpt" => Some((
+            "https://chatgpt.com/backend-api/wham/usage",
+            UsageAuth::OAuth,
+        )),
+        "claude" => Some((
+            "https://api.anthropic.com/api/oauth/usage",
+            UsageAuth::OAuth,
+        )),
+        "opencode-go" => Some((
+            "https://opencode.ai/inference/go/v1/usage",
+            UsageAuth::ApiKey,
+        )),
         _ => None,
     }
 }
@@ -526,6 +545,28 @@ fn parse_chatgpt_usage(body: &Value) -> Option<UsageWindows> {
     (windows.0.is_some() || windows.1.is_some() || windows.2.is_some()).then_some(windows)
 }
 
+/// Usage meters from opencode's `/v1/usage`: `rolling` (5-hour),
+/// `weekly` and `monthly`, each a `percent` of its limit.
+fn parse_opencode_usage(body: &Value) -> Option<UsageWindows> {
+    let usage = body.get("usage")?;
+    let meter = |name: &str| {
+        usage.get(name).and_then(|meter| {
+            meter
+                .get("percent")
+                .and_then(Value::as_f64)
+                .map(|utilization| UsageWindow {
+                    utilization,
+                    resets_at: meter
+                        .get("resetsAt")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                })
+        })
+    };
+    let windows = (meter("rolling"), meter("weekly"), meter("monthly"));
+    (windows.0.is_some() || windows.1.is_some() || windows.2.is_some()).then_some(windows)
+}
+
 fn parse_claude_usage(body: &Value) -> Option<UsageWindows> {
     let response: ClaudeUsageResponse = serde_json::from_value(body.clone()).ok()?;
     let five_hour = response.five_hour.map(|window| UsageWindow {
@@ -639,36 +680,54 @@ impl UpstreamAccount for ProviderClient {
 
     fn fetch_usage(&self) -> BoxFuture<'_, Result<Option<AccountUsage>, UpstreamError>> {
         Box::pin(async move {
-            let Some(url) = usage_endpoint(&self.name) else {
+            let Some((url, auth)) = usage_endpoint(&self.name) else {
                 return Ok(None);
             };
-            self.fetch_usage_at(url).await.map(Some)
+            self.fetch_usage_at(url, auth).await.map(Some)
         })
     }
 }
 
 impl ProviderClient {
-    async fn fetch_usage_at(&self, url: &str) -> Result<AccountUsage, UpstreamError> {
-        let Some(access) = self.oauth_access().await else {
-            return Err(UpstreamError::UsageRequiresOAuth {
-                provider: self.name.clone(),
-            });
-        };
-
+    /// Fetch a provider's usage meters, authenticated with an OAuth token or
+    /// the stored API key as `auth` says.
+    async fn fetch_usage_at(
+        &self,
+        url: &str,
+        auth: UsageAuth,
+    ) -> Result<AccountUsage, UpstreamError> {
         let mut headers = HeaderMap::new();
-        headers.insert(
-            AUTHORIZATION,
-            Self::header_value(&format!("Bearer {access}"))?,
-        );
-        self.insert_oauth_headers(&mut headers);
-        if let (Some(name), Some(account)) = (&self.account_header, self.oauth_account().await) {
-            let name =
-                reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
-                    UpstreamError::InvalidHeader {
-                        detail: error.to_string(),
-                    }
-                })?;
-            headers.insert(name, Self::header_value(&account)?);
+        match auth {
+            UsageAuth::OAuth => {
+                let Some(access) = self.oauth_access().await else {
+                    return Err(UpstreamError::UsageRequiresOAuth {
+                        provider: self.name.clone(),
+                    });
+                };
+                headers.insert(
+                    AUTHORIZATION,
+                    Self::header_value(&format!("Bearer {access}"))?,
+                );
+                self.insert_oauth_headers(&mut headers);
+                if let (Some(name), Some(account)) =
+                    (&self.account_header, self.oauth_account().await)
+                {
+                    let name = reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(
+                        |error| UpstreamError::InvalidHeader {
+                            detail: error.to_string(),
+                        },
+                    )?;
+                    headers.insert(name, Self::header_value(&account)?);
+                }
+            }
+            UsageAuth::ApiKey => {
+                let Some(key) = self.configured_key() else {
+                    return Err(UpstreamError::UsageRequiresOAuth {
+                        provider: self.name.clone(),
+                    });
+                };
+                headers.insert(AUTHORIZATION, Self::header_value(&format!("Bearer {key}"))?);
+            }
         }
         for (name, value) in &self.headers {
             let (Ok(name), Ok(value)) = (
@@ -707,6 +766,7 @@ impl ProviderClient {
         let windows = match self.name.as_str() {
             "chatgpt" => parse_chatgpt_usage(&body),
             "claude" => parse_claude_usage(&body),
+            "opencode-go" => parse_opencode_usage(&body),
             _ => None,
         }
         .ok_or_else(|| UpstreamError::UsageData {
@@ -1152,6 +1212,17 @@ impl ProviderClient {
             "sending upstream request body"
         );
 
+        // Debug aid: write every upstream body to `LOCAL_PROXY_DUMP_DIR`.
+        if let Some(dir) = std::env::var_os("LOCAL_PROXY_DUMP_DIR") {
+            let ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis());
+            let path = std::path::Path::new(&dir).join(format!("{}-{ms}.json", self.name));
+            if let Err(e) = std::fs::write(&path, body.to_string()) {
+                tracing::warn!(target: crate::LOG_TARGET, error = %e, "body dump failed");
+            }
+        }
+
         let resp = self
             .http
             .post(&url)
@@ -1554,7 +1625,7 @@ mod tests {
             )
             .unwrap();
 
-        let usage = client.fetch_usage_at(&url).await.unwrap();
+        let usage = client.fetch_usage_at(&url, UsageAuth::OAuth).await.unwrap();
         let headers = received.await.unwrap();
 
         assert_eq!(
@@ -1596,7 +1667,7 @@ mod tests {
             .client(&provider, "max", false, Some(usage_oauth_entry(None)))
             .unwrap();
 
-        let usage = client.fetch_usage_at(&url).await.unwrap();
+        let usage = client.fetch_usage_at(&url, UsageAuth::OAuth).await.unwrap();
         let headers = received.await.unwrap();
 
         assert_eq!(
@@ -2063,6 +2134,24 @@ mod tests {
     }
 
     #[test]
+    fn opencode_usage_reads_the_three_meters() {
+        let body = serde_json::json!({"usage": {
+            "rolling": {"status": "ok", "percent": 30, "resetsAt": "2026-11-21T15:00:00.000Z"},
+            "weekly": {"status": "rate-limited", "percent": 100, "resetsAt": "2026-11-23T00:00:00.000Z"},
+            "monthly": {"status": "ok", "percent": 50, "resetsAt": "2026-12-01T00:00:00.000Z"}
+        }});
+        let (rolling, weekly, monthly) = parse_opencode_usage(&body).unwrap();
+        assert!((rolling.unwrap().utilization - 30.0).abs() < f64::EPSILON);
+        assert!((weekly.unwrap().utilization - 100.0).abs() < f64::EPSILON);
+        assert_eq!(
+            monthly.unwrap().resets_at.as_deref(),
+            Some("2026-12-01T00:00:00.000Z")
+        );
+        assert!(parse_opencode_usage(&serde_json::json!({"usage": {}})).is_none());
+        assert!(parse_opencode_usage(&serde_json::json!({})).is_none());
+    }
+
+    #[test]
     fn quota_models_dedupes_bucket_model_ids() {
         let body = json!({"buckets": [
             {"modelId": "gemini-3-flash", "tokenType": "REQUESTS"},
@@ -2087,6 +2176,42 @@ mod tests {
                 context_window: Some(400_000),
             }]
         );
+    }
+
+    #[tokio::test]
+    async fn key_usage_reads_the_opencode_meters() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(head.starts_with("get /v1/usage"));
+            assert!(head.contains("authorization: bearer key"));
+            let body = br#"{"usage":{"rolling":{"status":"ok","percent":30,"resetsAt":"2026-11-21T15:00:00.000Z"},"weekly":{"status":"ok","percent":50,"resetsAt":"2026-11-23T00:00:00.000Z"},"monthly":{"status":"ok","percent":70,"resetsAt":"2026-12-01T00:00:00.000Z"}}}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(body).await.unwrap();
+        });
+        let mut p = provider(ProviderFormat::Openai);
+        p.name = "opencode-go".to_string();
+        let client = connector()
+            .client(&p, "default", false, Some(api_key("key")))
+            .unwrap();
+        assert!(client.has_usage_endpoint());
+        let usage = client
+            .fetch_usage_at(&format!("http://{addr}/v1/usage"), UsageAuth::ApiKey)
+            .await
+            .unwrap();
+        assert_eq!(usage.provider, "opencode-go");
+        assert!((usage.five_hour.unwrap().utilization - 30.0).abs() < f64::EPSILON);
+        assert!((usage.seven_day.unwrap().utilization - 50.0).abs() < f64::EPSILON);
+        assert!((usage.monthly.unwrap().utilization - 70.0).abs() < f64::EPSILON);
     }
 
     #[tokio::test]

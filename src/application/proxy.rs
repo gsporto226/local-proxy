@@ -461,6 +461,11 @@ pub async fn handle_chat(app: &AppState, req: ChatRequest<'_>) -> Result<ChatRep
         session_id,
         streaming,
     )?;
+    // The effort the upstream actually receives (after clamping), so the panel
+    // shows the translated level rather than Claude Code's own label.
+    if let Some(effort) = request::sent_effort(&upstream_body) {
+        app.recorder().record_effort(session_id, &effort);
+    }
 
     let cache_diagnostics = app.recorder().observe_cache(
         session_id,

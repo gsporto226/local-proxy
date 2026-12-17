@@ -1,5 +1,5 @@
 export type ProxyStatus = { version: string; port: number; pid: number; model: string | null; effort: string | null }
-export type SessionEffort = { model: string; value: string; source: 'selection' | 'request' } | null
+export type SessionEffort = { model: string; value: string; source: 'selection' | 'request'; upstream: string | null } | null
 export type ProxyAccount = { provider: string; alias: string; is_default: boolean }
 export type ProxyRateLimits = { h5: number | null; week: number | null }
 export type ProxyStatsWindow = 'session' | 'day' | 'week' | 'month' | 'all'
@@ -75,8 +75,16 @@ export type ProxyStatusline = {
   /** the session pin, else the provider's default account */
   account: { provider: string; alias: string } | null
   contextPercent: number | null
+  /** prompt tokens of the latest request, as the proxy counted them */
+  contextTokens: number | null
+  /** the model's context window, when known */
+  contextWindow: number | null
+  /** subscription quota percents from the provider's usage endpoint */
   rate5h: number | null
   rateWeek: number | null
+  rateMonth: number | null
+  /** the reasoning depth the provider actually received for this model */
+  thinking: { requested: string | null; upstream: string } | null
 }
 /** An admin call waiting on the person's confirmation. */
 export type ProxyPending = { label: string; method: string; path: string; body?: unknown }

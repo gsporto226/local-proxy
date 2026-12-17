@@ -85,6 +85,13 @@ export function providerOrder(accounts: readonly ProxyAccount[], pins: Readonly<
 const WINDOWS: ProxyStatsWindow[] = ['session', 'day', 'week', 'month', 'all']
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
 
+/** `high (request) → sent as medium`: the client's level, then the upstream's when they differ. */
+export function effortText(effort: { value: string; source: string; upstream: string | null } | null | undefined) {
+  if (!effort) return '(unknown until the next request)'
+  const sent = effort.upstream && effort.upstream !== effort.value ? ` → sent as ${effort.upstream}` : ''
+  return `${effort.value} (${effort.source})${sent}`
+}
+
 const tab = atom({ plugin: 'local-proxy', key: 'tab' } as const, 'Accounts')
 const status = atom({ plugin: 'local-proxy', key: 'status' } as const, null)
 const sessionEffort = atom({ plugin: 'local-proxy', key: 'sessionEffort' } as const, null)
@@ -157,6 +164,21 @@ async function api<T>($: $, method: string, path: string, body?: unknown): Promi
 }
 
 
+/**
+ * The effort the proxy actually sent upstream for this session, from its own
+ * store (`/admin/session/:id`); the translation to the upstream's levels is
+ * the proxy's, so the panel never re-derives it.
+ */
+async function sentEffortFor($: $, sessionId: string, model: string | null): Promise<string | null> {
+  if (!sessionId || !model) return null
+  try {
+    const data = await api<{ effort: string | null }>($, 'GET', `/admin/session/${encodeURIComponent(sessionId)}`)
+    return data.effort
+  } catch {
+    return null
+  }
+}
+
 // Every atom write redraws its readers; skip writes that would not change anything.
 // (Atoms must be named at each read/update call, so this is a check, not a wrapper.)
 const last = new Map<string, string>()
@@ -222,17 +244,19 @@ let interactive = false
 
 // Published under id 'local-proxy' via `$.statusline.publish` for a status line mod to render.
 async function statusLine($: $) {
-  const [u, modelId, effort, rl, acc, pinned] = await Promise.all([
+  const [u, modelId, effort, rl, acc, pinned, sid] = await Promise.all([
     $.session.usage(),
     $.session.model(),
     read($, sessionEffort),
     read($, rate),
     read($, accounts),
     read($, pins),
+    $.session.id(),
   ])
+  const sentEffort = await sentEffortFor($, sid, effort?.model ?? modelId ?? null)
   const usageRate = (kind: string) => u.rateLimits.find(r => r.kind === kind)?.percentUsed ?? null
   const model = modelId?.replace(/^anthropic:/, '') ?? null
-  const currentEffort = effort?.model === modelId ? effort : null
+  const currentEffort = effort?.model === modelId ? { ...effort, upstream: sentEffort ?? effort.upstream } : null
   const provider = model?.split('/')[0]
   const alias = provider && (pinned[provider] ?? acc.find(a => a.provider === provider && a.is_default)?.alias)
   const value: ProxyStatusline = {
@@ -241,8 +265,12 @@ async function statusLine($: $) {
     effortSource: currentEffort?.source ?? null,
     account: provider && alias ? { provider, alias } : null,
     contextPercent: u.context.percent ?? null,
+    contextTokens: u.context.tokens ?? null,
+    contextWindow: u.context.window ?? null,
     rate5h: rl?.h5 ?? usageRate('five_hour'),
     rateWeek: rl?.week ?? usageRate('seven_day'),
+    rateMonth: usageRate('monthly'),
+    thinking: currentEffort ? { requested: currentEffort.value, upstream: currentEffort.upstream } : null,
   }
   if (changed('statusline', value)) {
     try { await $.statusline.publish({ id: 'local-proxy', values: value }) }
@@ -260,7 +288,7 @@ async function selectSession($: $, command: 'model' | 'effort', value: string) {
 
 async function selectionChanged($: $, command: 'model' | 'effort', value: string) {
   const model = await $.session.model()
-  await update($, sessionEffort, () => command === 'effort' && model && EFFORTS.includes(value) ? { model, value, source: 'selection' } : null)
+  await update($, sessionEffort, () => command === 'effort' && model && EFFORTS.includes(value) ? { model, value, source: 'selection', upstream: null } : null)
   if (command === 'model') await syncContextWindow($)
   await statusLine($)
 }
@@ -411,7 +439,11 @@ export const register: Register = (on, options) => {
   on('turn.step', async function* ($, e, next) {
     if (origin && !e.agentId) {
       const model = await $.session.model()
-      await update($, sessionEffort, () => model && e.effort != null ? { model, value: String(e.effort), source: 'request' } : null)
+      // e.effort is what the client asked for; the proxy stores what it sent
+      // (after translating to the upstream's levels) for /admin/session.
+      await update($, sessionEffort, () => model && e.effort != null
+        ? { model, value: String(e.effort), source: 'request', upstream: null }
+        : null)
       await statusLine($)
     }
     return yield* next(e)
@@ -445,7 +477,7 @@ export const register: Register = (on, options) => {
         if (!value) {
           const model = await $.session.model()
           const effort = await read($, sessionEffort)
-          return { text: field === 'model' ? model ?? '(Claude Code default)' : effort?.model === model ? `${effort.value} (${effort.source})` : '(unknown until the next request)' }
+          return { text: field === 'model' ? model ?? '(Claude Code default)' : effort?.model === model ? effortText(effort) : '(unknown until the next request)' }
         }
         const argument = value === 'clear' ? field === 'model' ? 'default' : 'auto' : value
         $.clock.after(0, async () => {
@@ -574,7 +606,7 @@ export const register: Register = (on, options) => {
           {kv('Address', `127.0.0.1:${st.port}`)}
           {kv('PID', st.pid)}
           {kv('Session model', modelId?.replace(/^anthropic:/, '') ?? '(Claude Code default)')}
-          {kv('Session effort', effort?.model === modelId ? `${effort.value} (${effort.source})` : '(unknown until the next request)')}
+          {kv('Session effort', effort?.model === modelId ? effortText(effort) : '(unknown until the next request)')}
           {kv('Proxy default model', st.model ?? '(first available)')}
           {kv('Proxy default effort', st.effort ?? '(client decides)')}
           {kv('Accounts', [...active, ...defaults].join(', ') || '(none)')}
@@ -766,7 +798,7 @@ export const register: Register = (on, options) => {
             if (selected) await selectSession($, 'model', selected === '(Claude Code default)' ? 'default' : selected)
             await $.ui.invalidate('ui.render')
           }} />
-          <Button key="session-effort" label={`Session effort: ${effort?.model === modelId ? `${effort.value} (${effort.source})` : '(unknown)'}`} onPress={async () => {
+          <Button key="session-effort" label={`Session effort: ${effort?.model === modelId ? effortText(effort) : '(unknown)'}`} onPress={async () => {
             const selected = await choose($, 'Choose session effort', ['(auto)', ...EFFORTS])
             if (selected) await selectSession($, 'effort', selected === '(auto)' ? 'auto' : selected)
             await $.ui.invalidate('ui.render')
