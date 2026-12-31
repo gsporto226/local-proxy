@@ -8,20 +8,12 @@ TAG="${1:-}"
 INSTALL_DIR="${LOCAL_PROXY_INSTALL_DIR:-$HOME/.local/bin}"
 
 os="$(uname -s | tr '[:upper:]' '[:lower:]')"
-case "$os" in
-  linux*)  os="linux" ;;
-  darwin*) os="darwin" ;;
-  *)       echo "SO não suportado: $os" >&2; exit 1 ;;
-esac
-
 arch="$(uname -m)"
-case "$arch" in
-  x86_64|amd64) arch="x86_64" ;;
-  *) echo "Arquitetura não suportada: $arch (apenas x86_64)" >&2; exit 1 ;;
+case "$os/$arch" in
+  linux/x86_64|linux/amd64) ;;
+  *) echo "Ainda não publicamos binário para $os/$arch (este instalador atende só Linux x86_64)." >&2; exit 1 ;;
 esac
-
-bin="$os-local-proxy"
-if [ "$os" = "linux" ]; then bin="local-proxy"; fi
+bin="local-proxy"
 
 if [ -n "$TAG" ]; then
   release_url="https://api.github.com/repos/$REPO/releases/tags/$TAG"
@@ -33,7 +25,8 @@ echo "> Buscando release: $release_url"
 release="$(curl -fsSL -H "Accept: application/vnd.github+json" -H "User-Agent: local-proxy-installer" "$release_url")"
 tag="$(printf '%s' "$release" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n1)"
 
-asset_url="$(printf '%s' "$release" | tr '{' '\n' | grep -m1 "\"name\": *\"$bin\"" | sed -n 's/.*"browser_download_url": *"\([^"]*\)".*/\1/p')"
+# Só o campo da URL: não depende de o JSON vir formatado ou em uma linha.
+asset_url="$(printf '%s' "$release" | sed -n 's/.*"browser_download_url": *"\([^"]*\/'"$bin"'\)".*/\1/p')"
 if [ -z "$asset_url" ]; then
   echo "Binário '$bin' não encontrado no release $tag" >&2
   exit 1
