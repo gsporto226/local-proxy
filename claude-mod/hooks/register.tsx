@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { Elements, EngineInterface, Hook, Register } from 'claude-code'
 
-import type { AccountUsageResult, CacheDiagnostic, ProxyAccount, ProxyCacheStats, ProxyPending, ProxyRateLimits, ProxyStats, ProxyStatsWindow, ProxyStatus, ProxyStatusline } from '../types'
+import type { AccountUsageResult, CacheDiagnostic, ProxyAccount, ProxyCacheStats, ProxyMenu, ProxyPending, ProxyRateLimits, ProxyStats, ProxyStatsWindow, ProxyStatus, ProxyStatusline } from '../types'
 
 type $ = EngineInterface
 
@@ -106,6 +106,7 @@ const logs = atom({ plugin: 'local-proxy', key: 'logs' } as const, [])
 const confirm = atom({ plugin: 'local-proxy', key: 'confirm' } as const, null)
 const error = atom({ plugin: 'local-proxy', key: 'error' } as const, null)
 const routing = atom({ plugin: 'local-proxy', key: 'routing' } as const, false)
+const menu = atom({ plugin: 'local-proxy', key: 'menu' } as const, { rows: 0, isStale: false })
 const accountFilter = atom({ plugin: 'local-proxy', key: 'accountFilter' } as const, '')
 
 // The proxy this session talks to: the one it was launched through, else the
@@ -198,14 +199,29 @@ async function proxyServes($: $, model: string): Promise<boolean> {
 }
 
 /** Answers a model request in the proxy's place. A 400 is shown as is and not retried. */
-function refusal(cause: string) {
-  const message = `local-proxy: ${cause}. This request was not sent to Anthropic; to go there directly, turn routing off in /proxy.`
+function refusal(cause: string, advice = 'to go there directly, turn routing off in /proxy') {
+  const message = `local-proxy: ${cause}. This request was not sent to Anthropic; ${advice}.`
   return { value: {
     status: 400,
     ok: false,
     headers: { 'content-type': 'application/json' },
     text: JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message } }),
   } }
+}
+
+// The proxy's ids in Claude Code: the Code Mode prefix (`/model` rows) and the gateway marker.
+const CODE_MODE_PREFIX = 'claude-opus-5-5+'
+const PROXY_ID = /^(?:claude-opus-5-5\+)?(?:anthropic:)?/
+
+/** The proxy model in a request Anthropic could only answer with "not found". */
+function proxyModel(body: unknown) {
+  try {
+    const model = String(JSON.parse(String(body)).model)
+    const bare = model.replace(PROXY_ID, '')
+    return bare !== model || bare.includes('/') ? bare : undefined
+  } catch {
+    return undefined
+  }
 }
 
 const MODEL_REQUEST = /^https:\/\/api\.anthropic\.com(\/v1\/messages(?:\/count_tokens)?(?:\?.*)?)$/
@@ -216,7 +232,11 @@ const MODEL_REQUEST = /^https:\/\/api\.anthropic\.com(\/v1\/messages(?:\/count_t
  */
 export const route: Hook<'http.fetch'> = async ($, e, next) => {
   const path = next.origin.plugin === 'engine' && MODEL_REQUEST.exec(e.url)?.[1]
-  if (!path || !(await isRouting($)) || (await (launched ??= detect($)))) return next(e)
+  if (!path || (await (launched ??= detect($)))) return next(e)
+  if (!(await isRouting($))) {
+    const model = proxyModel(e.init?.body)
+    return model ? refusal(`${model} is a proxy model and routing is off`, 'turn routing on in /proxy (or `/proxy routing on`), or pick a Claude model in /model') : next(e)
+  }
   try {
     if (await proxyServes($, JSON.parse(String(e.init?.body)).model)) {
       // The engine keeps credentials to Anthropic's own origin; send no placeholder.
@@ -227,6 +247,131 @@ export const route: Hook<'http.fetch'> = async ($, e, next) => {
     return refusal(err instanceof Error ? err.message : String(err))
   }
   return next(e)
+}
+
+type CatalogModel = { id: string; display_name: string }
+
+/** The proxy's catalog as `/model` rows. The ids keep Code Mode on, as in `launch`. */
+const menuRows = (catalog: readonly CatalogModel[]) => catalog.map(m => ({
+  model: CODE_MODE_PREFIX + m.id.replace(PROXY_ID, ''),
+  label: m.display_name,
+  description: 'local-proxy',
+}))
+type MenuRow = ReturnType<typeof menuRows>[number]
+// A row says itself that the mod wrote it, so nothing else has to remember.
+const isMenuRow = (row: any): row is MenuRow =>
+  row?.description === 'local-proxy' && String(row.model).startsWith(CODE_MODE_PREFIX)
+
+/** The settings in `text`; throws on whatever a rewrite could lose. */
+function parseSettings(text: string): { settings: Record<string, unknown>; picker: Record<string, unknown>; options: unknown[] } {
+  const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
+  let settings: unknown
+  try {
+    settings = JSON.parse(text.replace(/^\uFEFF/, ''))
+  } catch {
+    throw new Error('it is not valid JSON')
+  }
+  // U+FFFD: bytes that are not UTF-8, already lost in reading.
+  if (!isObject(settings) || text.includes('\uFFFD')) throw new Error('it is not a UTF-8 JSON object')
+  const picker = settings.modelPicker ?? {}
+  if (!isObject(picker) || !Array.isArray(picker.options ?? [])) throw new Error('its modelPicker has an unknown shape')
+  return { settings, picker, options: (picker.options ?? []) as unknown[] }
+}
+
+/**
+ * settings.json with the mod's `/model` rows made those of `catalog` (none for
+ * an empty one). The person's rows, other settings and formatting stay.
+ */
+export function menuSettings(text: string, catalog: readonly CatalogModel[]) {
+  const { settings, picker, options } = parseSettings(text)
+  const kept = options.filter(row => !isMenuRow(row))
+  const added = menuRows(catalog).filter(row => !kept.some((own: any) => own?.model === row.model))
+  const next = [...kept, ...added]
+  if (JSON.stringify(next) === JSON.stringify(options)) return text
+  const { modelPicker: _, ...rest } = settings
+  const isEmpty = !next.length && Object.keys(picker).every(key => key === 'options')
+  const value = isEmpty ? rest : { ...settings, modelPicker: { ...picker, options: next } }
+  const json = JSON.stringify(value, null, /^\uFEFF?\s*\{\r?\n([ \t]+)/.exec(text)?.[1] ?? 2)
+  return (text.startsWith('\uFEFF') ? '\uFEFF' : '')
+    + (text.includes('\r\n') ? json.replaceAll('\n', '\r\n') : json)
+    + /\s*$/.exec(text)![0]
+}
+
+async function settingsPath($: $) {
+  const dir = await $.env.get('CLAUDE_CONFIG_DIR')
+  if (dir) return `${dir}/settings.json`
+  const home = (await $.env.get('USERPROFILE')) || (await $.env.get('HOME'))
+  if (!home) throw new Error('could not find your Claude Code settings: no home folder')
+  return `${home}/.claude/settings.json`
+}
+
+/** Rewrites the person's settings whole or not at all: a temporary file takes their place in one step. */
+async function writeMenu($: $, catalog: readonly CatalogModel[]) {
+  const path = await settingsPath($)
+  try {
+    const stat = (await $.fs.exists(path)) ? await $.fs.stat(path, { resolve: true }) : undefined
+    if (stat && (stat.kind !== 'file' || !stat.realPath)) throw new Error('it is not a readable file')
+    // A linked settings.json (dotfiles) stays a link; its target is what changes.
+    const target = stat?.realPath ?? path
+    const version = async () => (await $.fs.exists(target)) ? (await $.fs.stat(target)).version : 0
+    const before = await version()
+    const text = before ? await $.fs.read(target) : '{}'
+    const next = menuSettings(text, catalog)
+    if (next === text) return
+    const draft = `${target}.local-proxy-${await $.session.id()}.tmp`
+    try {
+      await $.fs.write(draft, next)
+      // ponytail: a writer between this look and the rename loses its change; settings.json has no lock to take.
+      if ((await version()) !== before) throw new Error('it was changed meanwhile; try again')
+      await $.fs.rename(draft, target)
+    } catch (err) {
+      await $.fs.remove(draft).catch(() => {})
+      throw err
+    }
+  } catch (err) {
+    throw new Error(`${path} was not changed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
+const fetchCatalog = async ($: $) => {
+  const r = await $.http.fetch(`${await base($)}/v1/models`, { method: 'GET', headers: { 'anthropic-version': '2023-06-01' }, timeoutMs: 5000 })
+  const models = r.ok ? JSON.parse(r.text).data as CatalogModel[] | undefined : undefined
+  if (!models?.length) throw new Error('the proxy lists no models')
+  return models
+}
+
+/** Re-reads the mod's `/model` rows; an unreadable file or catalog only leaves them unknown. */
+async function readMenu($: $) {
+  let value: ProxyMenu = { rows: 0, isStale: false }
+  try {
+    const text = await $.fs.read(await settingsPath($))
+    const rows = parseSettings(text).options.filter(isMenuRow).length
+    const catalog = rows ? await fetchCatalog($).catch(() => undefined) : undefined
+    value = { rows, isStale: !!catalog && menuSettings(text, catalog) !== text }
+  } catch { /* no settings yet, or none the mod can read: a press says why */ }
+  await update($, menu, () => value)
+}
+
+async function setMenu($: $, on: boolean) {
+  try {
+    await writeMenu($, on ? await fetchCatalog($) : [])
+    await update($, error, () => null)
+  } catch (err) {
+    await update($, error, () => err instanceof Error ? err.message : String(err))
+  }
+  await readMenu($)
+}
+
+async function askMenu($: $) {
+  try {
+    await ask($, {
+      menu: true,
+      label: `Add ${(await fetchCatalog($)).length} proxy models to the /model menu`,
+      detail: `This adds one modelPicker row per model to ${await settingsPath($)}. Your other settings and rows and the built-in models stay. The rows need routing on; you can remove them here.`,
+    })
+  } catch (err) {
+    await update($, error, () => err instanceof Error ? err.message : String(err))
+  }
 }
 
 async function api<T>($: $, method: string, path: string, body?: unknown): Promise<T> {
@@ -332,7 +477,7 @@ async function statusLine($: $) {
   ])
   const sentEffort = await sentEffortFor($, sid, effort?.model ?? modelId ?? null)
   const usageRate = (kind: string) => u.rateLimits.find(r => r.kind === kind)?.percentUsed ?? null
-  const model = modelId?.replace(/^anthropic:/, '') ?? null
+  const model = modelId?.replace(PROXY_ID, '') ?? null
   const currentEffort = effort?.model === modelId ? { ...effort, upstream: sentEffort ?? effort.upstream } : null
   const provider = model?.split('/')[0]
   const alias = provider && (pinned[provider] ?? acc.find(a => a.provider === provider && a.is_default)?.alias)
@@ -544,6 +689,7 @@ export const register: Register = (on, options) => {
         const isOn = await isRouting($)
         await update($, routing, () => isOn)
         await refresh($, true)
+        if (!(await launched)) await readMenu($)
         // Nothing to list without a proxy: open where it can be started.
         if (!(await read($, status))) await update($, tab, () => 'Status')
         // Focused, so digits and Enter go to the panel, not the prompt; Esc closes it.
@@ -618,7 +764,7 @@ export const register: Register = (on, options) => {
       void $.ui.close({ id: PANE }).catch(() => {})
     }
     const { Box, Text, Button, Input } = $.ui.resolve(e) as Elements['terminal']
-    const [current, st, err, pending, isOn] = await Promise.all([read($, tab), read($, status), read($, error), read($, confirm), read($, routing)])
+    const [current, st, err, pending, isOn, inMenu] = await Promise.all([read($, tab), read($, status), read($, error), read($, confirm), read($, routing), read($, menu)])
     const rows = Math.max(3, e.props.scroll.bodyRows - 6)
 
     // Match Claude Code's compact tab strip and highlighted active tab.
@@ -645,6 +791,12 @@ export const register: Register = (on, options) => {
         <Box flexDirection="column">
           <Button key="routing" label={`Routing: ${isOn ? 'on' : 'off'}`} onPress={() => setRouting($, !isOn)} />
           <Text dimColor>{isOn ? 'Models the proxy serves go through it, in every session.' : 'Turn on to use the proxy models from a plain `claude`.'}</Text>
+          <Box flexDirection="row" gap={1}>
+            <Button key="menu" label={`Proxy models in /model: ${inMenu.rows || 'off'}`} onPress={() => inMenu.rows ? setMenu($, false) : askMenu($)} />
+            {inMenu.rows > 0 && <Button key="menu-update" label="Update list" plain onPress={() => setMenu($, true)} />}
+          </Box>
+          {inMenu.isStale && <Text color="warning">The proxy catalog changed since the /model list was written.</Text>}
+          {inMenu.rows > 0 && !isOn && <Text color="warning">Those models need routing on.</Text>}
         </Box>
       )
     const kv = (k: string, v: unknown) => (
@@ -683,6 +835,7 @@ export const register: Register = (on, options) => {
       body = (
         <Box flexDirection="column" gap={0}>
           <Text bold>{pending.label}?</Text>
+          {'menu' in pending && <Text>{pending.detail}</Text>}
           <Box flexDirection="row" gap={2}>
             <Button
               key="confirm-yes"
@@ -690,7 +843,8 @@ export const register: Register = (on, options) => {
               variant="primary"
               onPress={async () => {
                 await update($, confirm, () => null)
-                await act($, pending.method, pending.path, pending.body)
+                if ('menu' in pending) await setMenu($, true)
+                else await act($, pending.method, pending.path, pending.body)
                 await $.ui.invalidate('ui.render')
               }}
             />
@@ -709,7 +863,7 @@ export const register: Register = (on, options) => {
           {kv('Version', st.version)}
           {kv('Address', `127.0.0.1:${st.port}`)}
           {kv('PID', st.pid)}
-          {kv('Session model', modelId?.replace(/^anthropic:/, '') ?? '(Claude Code default)')}
+          {kv('Session model', modelId?.replace(PROXY_ID, '') ?? '(Claude Code default)')}
           {kv('Session effort', effort?.model === modelId ? effortText(effort) : '(unknown until the next request)')}
           {kv('Proxy default model', st.model ?? '(first available)')}
           {kv('Proxy default effort', st.effort ?? '(client decides)')}
@@ -899,7 +1053,7 @@ export const register: Register = (on, options) => {
       const modelChoices = ['(Claude Code default)', ...mods]
       body = (
         <Box flexDirection="column" gap={0}>
-          <Button key="session-model" label={`Session model: ${modelId?.replace(/^anthropic:/, '') ?? '(Claude Code default)'}`} autoFocus onPress={async () => {
+          <Button key="session-model" label={`Session model: ${modelId?.replace(PROXY_ID, '') ?? '(Claude Code default)'}`} autoFocus onPress={async () => {
             const selected = await choose($, 'Choose a model', modelChoices)
             if (selected) await selectSession($, 'model', selected === '(Claude Code default)' ? 'default' : selected)
             await $.ui.invalidate('ui.render')
