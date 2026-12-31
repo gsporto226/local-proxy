@@ -1,27 +1,29 @@
 #!/usr/bin/env pwsh
+# Mantenha este arquivo em ASCII puro (sem acentos): sem BOM o Windows PowerShell
+# 5.1 o leria como ANSI, e com BOM `irm | iex` falha.
 <#
 .SYNOPSIS
-  Instala o binário `local-proxy` a partir do último release do GitHub.
+  Instala o binario `local-proxy` a partir do ultimo release do GitHub.
 
 .DESCRIPTION
-  Baixa o binário da plataforma/arquitetura atual do último release de
-  gsporto226/local-proxy (ou de uma tag específica com -Tag), verifica o
+  Baixa o binario da plataforma/arquitetura atual do ultimo release de
+  gsporto226/local-proxy (ou de uma tag especifica com -Tag), verifica o
   SHA256 publicado e instala em <InstallDir>/local-proxy(.exe).
 
 .PARAMETER Repo
-  Repositório "dono/nome" (padrão: gsporto226/local-proxy).
+  Repositorio "dono/nome" (padrao: gsporto226/local-proxy).
 
 .PARAMETER Tag
-  Tag específica do release. Se omitido, usa o último release.
+  Tag especifica do release. Se omitido, usa o ultimo release.
 
 .PARAMETER InstallDir
-  Diretório de instalação (padrão: ~/.local/bin).
+  Diretorio de instalacao (padrao: ~/.local/bin).
 
 .PARAMETER AddToPath
-  Se informado, adiciona InstallDir ao PATH do usuário (best-effort).
+  Se informado, adiciona InstallDir ao PATH do usuario (best-effort).
 
 .PARAMETER SkipVerify
-  Pula a verificação de SHA256.
+  Pula a verificacao de SHA256.
 
 .EXAMPLE
   ./install.ps1
@@ -36,6 +38,10 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# No Windows PowerShell 5.1 a barra de progresso torna o download muito lento.
+$ProgressPreference = "SilentlyContinue"
+# Versoes antigas do Windows nao oferecem TLS 1.2 por padrao; o GitHub exige.
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 function Get-Os {
   $isWin = Get-Variable -Name IsWindows -ErrorAction SilentlyContinue
@@ -60,7 +66,7 @@ function Get-Os {
     if ($s -like "linux*") { return "linux" }
   }
 
-  throw "Não foi possível detectar o sistema operacional."
+  throw "Nao foi possivel detectar o sistema operacional."
 }
 
 function Get-Arch {
@@ -84,8 +90,8 @@ function Get-Arch {
 
 $os = Get-Os
 $arch = Get-Arch
-if ($arch -ne "x86_64") {
-  throw "Ainda não publicamos binário para $os/$arch (apenas x86_64)."
+if ($arch -ne "x86_64" -or $os -notin "windows", "linux") {
+  throw "Ainda nao publicamos binario para $os/$arch (apenas Windows e Linux x86_64)."
 }
 
 $binName = if ($os -eq "windows") { "local-proxy.exe" } else { "local-proxy" }
@@ -106,10 +112,10 @@ $tag = $release.tag_name
 
 $asset = $release.assets | Where-Object { $_.name -eq $binName } | Select-Object -First 1
 if (-not $asset) {
-  throw "Binário '$binName' não encontrado no release $tag."
+  throw "Binario '$binName' nao encontrado no release $tag."
 }
 
-$tmpDir = Join-Path $env:TEMP "local-proxy-install-$PID"
+$tmpDir = Join-Path ([IO.Path]::GetTempPath()) "local-proxy-install-$PID"
 New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
 
 try {
@@ -118,15 +124,17 @@ try {
   $shaPath = Join-Path $tmpDir ($binName + ".sha256")
 
   Write-Host "> Baixando $($asset.name) ($tag)..." -ForegroundColor Cyan
-  Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $binPath
+  Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $binPath
 
   if (-not $SkipVerify) {
     Write-Host "> Verificando SHA256..." -ForegroundColor Cyan
-    Invoke-WebRequest -Uri $shaUrl -OutFile $shaPath
+    Invoke-WebRequest -UseBasicParsing -Uri $shaUrl -OutFile $shaPath
     $expected = ((Get-Content $shaPath -Raw) -split "\s+")[0].ToLowerInvariant()
-    $actual = (Get-FileHash -LiteralPath $binPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    # .NET em vez de Get-FileHash: o 5.1 nao o encontra quando herda o PSModulePath do PowerShell 7.
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $actual = [BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($binPath))).Replace("-", "").ToLowerInvariant()
     if ($expected -ne $actual) {
-      throw "SHA256 não confere. esperado=$expected obtido=$actual"
+      throw "SHA256 nao confere. esperado=$expected obtido=$actual"
     }
     Write-Host "  OK: $actual" -ForegroundColor Green
   }
@@ -147,7 +155,7 @@ try {
       $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
       if ($userPath -notlike "*$InstallDir*") {
         [Environment]::SetEnvironmentVariable("Path", "$userPath;$InstallDir", "User")
-        Write-Host "> $InstallDir adicionado ao PATH do usuário (reabra o terminal)." -ForegroundColor Yellow
+        Write-Host "> $InstallDir adicionado ao PATH do usuario (reabra o terminal)." -ForegroundColor Yellow
       }
     } else {
       $shell = Split-Path -Leaf $env:SHELL

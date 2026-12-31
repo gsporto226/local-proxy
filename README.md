@@ -41,7 +41,7 @@ Three ways to get `local-proxy`.
 
 The installers fetch the latest release from GitHub, verify the SHA256, and install to `~/.local/bin`.
 
-Linux and macOS:
+Linux x86_64 (there is no prebuilt binary for macOS or ARM; use Cargo there):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/gsporto226/local-proxy/main/install.sh | bash
@@ -53,7 +53,7 @@ Windows, PowerShell (any version, 5.1 included):
 irm https://raw.githubusercontent.com/gsporto226/local-proxy/main/install.ps1 | iex
 ```
 
-`install.sh` respects `LOCAL_PROXY_REPO` for a different owner/repo, `LOCAL_PROXY_INSTALL_DIR` for a target directory, and `LOCAL_PROXY_SKIP_VERIFY=1` to skip the SHA256 check. `install.ps1` takes the same options as parameters: `-Repo`, `-Tag`, `-InstallDir`, `-AddToPath`, and `-SkipVerify`.
+`install.sh` takes an optional release tag as its argument (`bash -s -- v0.31.0` when piped) and respects `LOCAL_PROXY_REPO` for a different owner/repo, `LOCAL_PROXY_INSTALL_DIR` for a target directory, and `LOCAL_PROXY_SKIP_VERIFY=1` to skip the SHA256 check. `install.ps1` takes the same options as parameters: `-Repo`, `-Tag`, `-InstallDir`, `-AddToPath`, and `-SkipVerify`.
 
 ### Cargo
 
