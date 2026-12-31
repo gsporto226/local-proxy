@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
-import { cacheTokenText, formatResetTime, fuzzyMatch, meter, plain, providerOrder, tailFit } from './register'
+import { cacheTokenText, formatResetTime, fuzzyMatch, meter, plain, providerOrder, route, tailFit } from './register'
 
 const BASE = 'http://127.0.0.1:9999'
 const ROUTES: Record<string, unknown> = {
@@ -56,7 +56,13 @@ const ROUTES: Record<string, unknown> = {
  * Mocks the proxy's HTTP API, the clock, env, session and the SSE child; records
  * each call and each registered command. `baseUrl` is Claude's ANTHROPIC_BASE_URL.
  */
-function mockProxy(on: On, opts: { sse?: string[]; baseUrl?: string; routes?: Record<string, unknown>; env?: Record<string, string>; model?: () => string; contextDown?: () => boolean } = {}) {
+function mockProxy(on: On, opts: { sse?: string[]; baseUrl?: string; routes?: Record<string, unknown>; env?: Record<string, string>; model?: () => string; contextDown?: () => boolean; store?: Record<string, unknown>; stdout?: string } = {}) {
+  const spawned: string[] = []
+  mock.store(on, opts.store)
+  on('process.run', ($, e) => {
+    spawned.push(e.argv.join(' '))
+    return { value: { exitCode: 0, stdout: opts.stdout ?? JSON.stringify({ state: 'running', address: BASE, version: '0.32.0' }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
   const calls: string[] = []
   const commands: string[] = []
   const nativeCommands: string[] = []
@@ -114,7 +120,7 @@ function mockProxy(on: On, opts: { sse?: string[]; baseUrl?: string; routes?: Re
     for (const text of opts.sse ?? []) yield { stream: 'stdout' as const, text }
     return { value: { code: 0, signal: null } }
   })
-  return { calls, commands, nativeCommands, opened, openArgs, clock }
+  return { spawned, calls, commands, nativeCommands, opened, openArgs, clock }
 }
 
 type Dollar = Parameters<Parameters<typeof test>[1] & (($: any, on: On) => unknown)>[0]
@@ -184,15 +190,10 @@ test('an unavailable context lookup removes the previous model limit', async ($,
 })
 
 test('/proxy <args> runs the CLI and returns its output', async ($, on) => {
-  mockProxy(on)
-  let argv: readonly string[] = []
-  on('process.run', ($, e) => {
-    argv = e.argv
-    return { value: { exitCode: 0, stdout: 'local-proxy 0.25.2\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
-  })
+  const { spawned } = mockProxy(on, { stdout: 'local-proxy 0.25.2\n' })
   await start($)
   const { text } = await $.command.run(run('--version'))
-  expect(argv).toEqual(['local-proxy', '--version'])
+  expect(spawned).toEqual(['local-proxy --version'])
   expect(text).toBe('local-proxy 0.25.2')
 })
 
@@ -438,18 +439,150 @@ test('exported account prefers the session pin', { plugins: [STATUSLINE] }, asyn
 
 for (const [why, opts] of [
   ['no ANTHROPIC_BASE_URL', { baseUrl: '' }],
-  ['a remote base URL', { baseUrl: 'https://api.anthropic.com' }],
+  ['a remote base URL', { baseUrl: 'https://gateway.example' }],
   ['a local gateway that is not local-proxy', { routes: {} }],
 ] as const) {
-  test(`the mod stays inert with ${why}`, { plugins: [STATUSLINE] }, async ($, on) => {
-    const { commands, calls } = mockProxy(on, opts)
+  test(`with ${why}, /proxy opens but nothing is polled, run or published`, { plugins: [STATUSLINE] }, async ($, on) => {
+    const { commands, calls, spawned, clock, opened } = mockProxy(on, opts)
     const out = exported(on)
     await start($)
-    expect(commands).toEqual([])
+    await clock.advance(20_000)
+    expect(commands).toEqual(['proxy'])
     expect(out.value).toBeUndefined()
+    expect(spawned).toEqual([])
     expect(calls.filter(c => !c.endsWith('/admin/status'))).toEqual([])
+    await $.command.run(run(''))
+    expect(opened).toEqual(['proxy'])
   })
 }
+
+test('a headless session without a proxy stays inert', async ($, on) => {
+  const { commands, calls, spawned } = mockProxy(on, { baseUrl: '' })
+  await $.session.start({ cwd: '.', surface: 'terminal', isInteractive: false })
+  expect([commands, calls, spawned]).toEqual([[], [], []])
+})
+
+const ROUTED = { ...ROUTES, 'GET /admin/route?model=openai%2Fgpt-x': { proxy: true }, 'GET /admin/route?model=claude-haiku-4-5': { proxy: false } }
+
+test('routing is off until the panel turns it on, and the choice is stored', async ($, on) => {
+  mockProxy(on, { baseUrl: '', routes: ROUTED })
+  await start($)
+  await $.command.run(run(''))
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-Status' })
+  expect(await ui.find({ text: /Routing: off/ })).toBeDefined()
+  await ui.press({ key: 'routing' })
+  // Opening the panel reads the stored choice back.
+  await $.command.run(run(''))
+  expect(await ui.find({ text: /Routing: on/ })).toBeDefined()
+  await ui.press({ key: 'routing' })
+  expect(await ui.find({ text: /Routing: off/ })).toBeDefined()
+})
+
+test('/proxy routing sets and reports the stored choice', async ($, on) => {
+  mockProxy(on, { baseUrl: '', routes: ROUTED })
+  await start($)
+  expect((await $.command.run(run('routing'))).text).toBe('Routing is off.')
+  expect((await $.command.run(run('routing on'))).text).toBe('Routing is on.')
+  expect((await $.command.run(run('routing'))).text).toBe('Routing is on.')
+  expect((await $.command.run(run('routing maybe'))).text).toContain('Usage')
+})
+
+test('with routing stored on, a new session connects to the configured address', async ($, on) => {
+  const { calls, spawned } = mockProxy(on, { baseUrl: '', routes: ROUTED, store: { routing: true } })
+  await start($)
+  expect(spawned).toEqual(['local-proxy status --json'])
+  expect(calls).toContain('GET /admin/route?model=anthropic%3Aopenai%2Fgpt-x')
+})
+
+test('a session launched through the proxy shows no routing switch', async ($, on) => {
+  const { spawned } = mockProxy(on, { store: { routing: true } })
+  await start($)
+  await $.command.run(run(''))
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-Status' })
+  expect(await ui.find({ key: 'routing' })).toBeUndefined()
+  expect(spawned).toEqual([])
+})
+
+test('a routed session takes the proxy context window only for models the proxy serves', async ($, on) => {
+  let model = 'openai/gpt-x'
+  mockProxy(on, { baseUrl: '', store: { routing: true }, model: () => model, routes: { ...ROUTED,
+    'GET /admin/model-context?model=openai%2Fgpt-x': { context_window: 128000 },
+    'GET /admin/model-context?model=claude-haiku-4-5': { context_window: 64000 },
+  } })
+  const writes: unknown[] = []
+  on('env.set', ($, e) => { writes.push(e.value); return { value: undefined } })
+  await start($)
+  expect(writes.at(-1)).toBe('128000')
+  model = 'claude-haiku-4-5'
+  await $.prompt.submit({ text: 'hi', origin: { kind: 'composer' } } as never)
+  expect(writes.at(-1)).toBeUndefined()
+})
+
+// The kit cannot raise an engine request, so `route` runs here over a stand-in
+// `$`; e2e/routing-mod.test.ts drives it from a real Claude Code.
+const MESSAGES = 'https://api.anthropic.com/v1/messages?beta=true'
+async function send(model: string | undefined, opts: { url?: string; on?: boolean; from?: string; reply?: object | 'down'; status?: string } = {}) {
+  const sent: { url: string; init?: any }[] = []
+  const $ = {
+    store: { get: async () => opts.on ?? true },
+    env: { get: async () => undefined },
+    process: { run: async () => ({ exitCode: 0, stdout: opts.status ?? `{"address":"${BASE}"}`, stderr: '' }) },
+    http: { fetch: async () => {
+      if (opts.reply === 'down') throw new Error('ECONNREFUSED')
+      return { ok: true, status: 200, headers: {}, text: JSON.stringify(opts.reply ?? { proxy: true }) }
+    } },
+  }
+  const next = Object.assign(async (e: any) => { sent.push(e); return { value: { status: 200, ok: true, headers: {}, text: '' } } }, { origin: { plugin: opts.from ?? 'engine' } })
+  const init = {
+    method: 'POST',
+    headers: { Authorization: '[redacted]', 'x-api-key': '[redacted]', 'anthropic-version': '2023-06-01' },
+    body: model === undefined ? 'not json' : JSON.stringify({ model }),
+    compress: 'gzip',
+  }
+  const { value } = await route($ as never, { url: opts.url ?? MESSAGES, init } as never, next as never) as any
+  return { sent: sent[0], value }
+}
+
+test('a routed request goes to the proxy uncompressed, marked and without the withheld credentials', async () => {
+  const { sent } = await send('openai/gpt-x')
+  expect(sent?.url).toBe(`${BASE}/mod/v1/messages?beta=true`)
+  expect(sent?.init.headers).toEqual({ 'anthropic-version': '2023-06-01', 'x-local-proxy-mod': '1' })
+  expect(sent?.init.compress).toBeUndefined()
+  expect(sent?.init.body).toBe('{"model":"openai/gpt-x"}')
+  const counted = await send('openai/gpt-x', { url: 'https://api.anthropic.com/v1/messages/count_tokens' })
+  expect(counted.sent?.url).toBe(`${BASE}/mod/v1/messages/count_tokens`)
+})
+
+test('everything the mod does not route goes on untouched', async () => {
+  for (const opts of [
+    { on: false },
+    { reply: { proxy: false } },
+    { from: 'another-plugin' },
+    { url: 'https://api.anthropic.com/api/oauth/profile' },
+    { url: 'https://api.anthropic.com/v1/messages/batches' },
+    { url: 'https://gateway.example/v1/messages' },
+  ]) {
+    const { sent } = await send('claude-haiku-4-5', opts)
+    expect(sent?.url).toBe(opts.url ?? MESSAGES)
+    expect(sent?.init.compress).toBe('gzip')
+  }
+})
+
+test('a request the mod cannot route is refused with the cause, never sent', async () => {
+  for (const [model, opts, cause] of [
+    ['openai/gpt-x', { reply: 'down' }, /nothing answers at http:\/\/127\.0\.0\.1:9999/],
+    ['openai/gpt-x', { reply: {} }, /too old/],
+    ['openai/gpt-x', { reply: 'down', status: 'running' }, /too old/],
+    [undefined, {}, /JSON/],
+  ] as const) {
+    const { sent, value } = await send(model, opts)
+    expect(sent).toBeUndefined()
+    expect(value.status).toBe(400)
+    expect(JSON.parse(value.text).error.message).toMatch(cause)
+  }
+})
 
 test('forward launch: the mod finds the proxy through HTTPS_PROXY', { plugins: [STATUSLINE] }, async ($, on) => {
   const { commands } = mockProxy(on, { baseUrl: '', env: { HTTPS_PROXY: BASE } })

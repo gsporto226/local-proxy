@@ -272,12 +272,21 @@ pub fn spawn_launch_proxy(args: &[String]) -> io::Result<std::process::Child> {
 fn load_config(ports: &Ports, config_path: &Path) -> Result<Config, CliError> {
     if config_path == paths::global_config_path() && !config_path.exists() {
         ports.config.create_default(config_path)?;
-        println!(
+        // stderr: `status --json` owns stdout.
+        eprintln!(
             "criado config default em {} — edite e rode de novo",
             config_path.display()
         );
     }
     Ok(runtime::effective_config(ports, config_path)?)
+}
+
+/// The port `serve` binds without `--port`: `LOCAL_PROXY_PORT`, else the config.
+fn configured_port(config: &Config) -> u16 {
+    std::env::var("LOCAL_PROXY_PORT")
+        .ok()
+        .and_then(|port| port.parse().ok())
+        .unwrap_or(config.server.port)
 }
 
 // ---------------------------------------------------------------------------
@@ -368,9 +377,7 @@ pub async fn serve(
     }
 
     let host = host_flag.unwrap_or_else(|| state.config.server.host.clone());
-    let port = port_flag
-        .or_else(|| std::env::var("LOCAL_PROXY_PORT").ok()?.parse().ok())
-        .unwrap_or(state.config.server.port);
+    let port = port_flag.unwrap_or_else(|| configured_port(&state.config));
     let addr = format!("{host}:{port}");
 
     let app_state = AppState::new(state, ports);
@@ -833,14 +840,40 @@ pub fn setup_claude(uninstall: bool) -> miette::Result<()> {
 // status / stop / logs / models
 // ---------------------------------------------------------------------------
 
-/// Print whether the proxy is currently running.
+/// The `status --json` report: where a local client reaches the proxy, whether
+/// something answers there, and this binary's version.
+fn status_json(config: &Config) -> serde_json::Value {
+    let port = configured_port(config);
+    // A wildcard bind is not an address a client can dial.
+    let host = match config.server.host.as_str() {
+        "0.0.0.0" => "127.0.0.1",
+        "::" | "[::]" => "[::1]",
+        host => host,
+    };
+    let state = if is_serving(host, port) {
+        "running"
+    } else {
+        "stopped"
+    };
+    serde_json::json!({
+        "state": state,
+        "address": format!("http://{host}:{port}"),
+        "version": env!("CARGO_PKG_VERSION"),
+    })
+}
+
+/// Print whether the proxy is currently running, as text or as JSON.
 ///
 /// # Errors
 ///
 /// Returns an error if the config cannot be loaded.
 #[allow(clippy::needless_pass_by_value)]
-pub fn status(ports: &Ports, config_path: PathBuf) -> miette::Result<()> {
+pub fn status(ports: &Ports, config_path: PathBuf, json: bool) -> miette::Result<()> {
     let config = load_config(ports, &config_path)?;
+    if json {
+        println!("{}", status_json(&config));
+        return Ok(());
+    }
     let running = is_serving(&config.server.host, config.server.port);
     match read_pid() {
         Some(pid) if running => println!(
@@ -2136,6 +2169,24 @@ mod tests {
         assert!(!is_newer("v1.2.3", "v1.2.3"));
         assert!(!is_newer("v1.2.2", "v1.2.3"));
         assert!(!is_newer("garbage", "v1.2.3"));
+    }
+
+    #[test]
+    fn status_json_reports_the_configured_address_and_state() {
+        let _guard = crate::TEST_STATE_LOCK.lock().unwrap();
+        std::env::remove_var("LOCAL_PROXY_PORT");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut config = Config::default();
+        config.server.host = "0.0.0.0".to_string();
+        config.server.port = port;
+        let report = status_json(&config);
+        assert_eq!(report["state"], "running");
+        assert_eq!(report["address"], format!("http://127.0.0.1:{port}"));
+        assert_eq!(report["version"], env!("CARGO_PKG_VERSION"));
+
+        drop(listener);
+        assert_eq!(status_json(&config)["state"], "stopped");
     }
 
     #[test]
