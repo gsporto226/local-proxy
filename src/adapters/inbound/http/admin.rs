@@ -29,6 +29,7 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/providers", get(providers))
         .route("/admin/models", get(models))
         .route("/admin/model-context", get(model_context))
+        .route("/admin/route", get(route))
         .route("/admin/stats", get(stats))
         .route("/admin/rate-limits", get(rate_limits))
         .route("/admin/account-usage", get(account_usage))
@@ -48,7 +49,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// Reject any peer that is not loopback (or unknown) with `403`.
-async fn loopback_only(req: Request, next: Next) -> Response {
+pub(super) async fn loopback_only(req: Request, next: Next) -> Response {
     let loopback = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -56,7 +57,7 @@ async fn loopback_only(req: Request, next: Next) -> Response {
     if loopback {
         next.run(req).await
     } else {
-        error(StatusCode::FORBIDDEN, "admin API is loopback-only")
+        error(StatusCode::FORBIDDEN, "loopback-only endpoint")
     }
 }
 
@@ -143,6 +144,14 @@ async fn model_context(
         "model": model,
         "context_window": provider.context_windows.get(&model)
     })))
+}
+
+/// Whether the mod must send a request for this model here (`proxy: true`) or
+/// leave it on its way to Anthropic.
+async fn route(State(app): State<AppState>, Query(query): Query<ModelContextQuery>) -> Json<Value> {
+    let state = app.snapshot().await;
+    let proxy = crate::application::proxy::serves_model(&state, &query.model);
+    Json(json!({ "proxy": proxy }))
 }
 
 #[derive(Deserialize)]

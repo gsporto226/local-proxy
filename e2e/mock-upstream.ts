@@ -103,6 +103,21 @@ function chatHandler(body: any): Response {
 }
 
 function messagesHandler(body: any): Response {
+  // A prompt saying DELEGATE gets a call to the `helper` subagent, once.
+  const agentTool = body?.tools?.find((tool: any) => tool.name === "Agent" || tool.name === "Task");
+  const said = JSON.stringify(body?.messages ?? []);
+  if (body?.stream && agentTool && said.includes("DELEGATE") && !said.includes("tool_result")) {
+    const input = JSON.stringify({ description: "help", prompt: "say hi", subagent_type: "helper", run_in_background: false });
+    const events = [
+      { type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", model: "claude-sonnet-4-5", content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 2, output_tokens: 0 } } },
+      { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_1", name: agentTool.name, input: {} } },
+      { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: input } },
+      { type: "content_block_stop", index: 0 },
+      { type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 2 } },
+      { type: "message_stop" },
+    ];
+    return sse(events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""));
+  }
   if (body?.stream) {
     const events = [
       { type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", model: "claude-sonnet-4-5", content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 2, output_tokens: 0 } } },

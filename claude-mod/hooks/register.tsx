@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { Elements, EngineInterface, Register } from 'claude-code'
+import type { Elements, EngineInterface, Hook, Register } from 'claude-code'
 
 import type { AccountUsageResult, CacheDiagnostic, ProxyAccount, ProxyCacheStats, ProxyPending, ProxyRateLimits, ProxyStats, ProxyStatsWindow, ProxyStatus, ProxyStatusline } from '../types'
 
@@ -105,11 +105,15 @@ const rate = atom({ plugin: 'local-proxy', key: 'rate' } as const, null)
 const logs = atom({ plugin: 'local-proxy', key: 'logs' } as const, [])
 const confirm = atom({ plugin: 'local-proxy', key: 'confirm' } as const, null)
 const error = atom({ plugin: 'local-proxy', key: 'error' } as const, null)
+const routing = atom({ plugin: 'local-proxy', key: 'routing' } as const, false)
 const accountFilter = atom({ plugin: 'local-proxy', key: 'accountFilter' } as const, '')
 
-// The proxy this session talks to: Claude's own base URL, when it is a loopback
-// address (where `launch`/`serve` put it). Undefined means no proxy connection.
+// The proxy this session talks to: the one it was launched through, else the
+// configured one once routing or the panel needed it. Undefined: none so far.
 let origin: string | undefined
+// The proxy Claude Code itself was pointed at (`launch`), settled once per load:
+// such a session already reaches it, so the mod must not reroute its requests.
+let launched: Promise<string | undefined> | undefined
 let originalContextWindow: string | undefined
 let contextWindowApplied = false
 
@@ -122,7 +126,8 @@ async function syncContextWindow($: $) {
   }
   try {
     const model = await $.session.model()
-    if (!model) return await restore()
+    // A model left to Anthropic keeps Claude Code's own window.
+    if (!model || (!(await launched) && !(await isRouting($) && await proxyServes($, model)))) return await restore()
     const data = await api<{ context_window: unknown }>($, 'GET', `/admin/model-context?model=${encodeURIComponent(model)}`)
     const window = data.context_window
     if (typeof window !== 'number' || !Number.isSafeInteger(window) || window <= 0) return await restore()
@@ -149,12 +154,83 @@ async function detect($: $) {
   return r?.ok && JSON.parse(r.text || '{}').version ? url.origin : undefined
 }
 
-async function base() {
-  return origin ?? 'http://127.0.0.1:8787'
+/** The configured proxy's address, from the CLI: up or not, the port is its to know. */
+async function locate($: $) {
+  const { stdout } = await $.process.run(['local-proxy', 'status', '--json'], { timeoutMs: 10_000 })
+    .catch(err => { throw new Error(`could not run local-proxy (${String(err)})`) })
+  try {
+    return new URL(JSON.parse(stdout).address).origin
+  } catch {
+    throw new Error('the installed local-proxy is too old for routing; run `local-proxy update`')
+  }
+}
+
+async function base($: $) {
+  return origin ??= await locate($)
+}
+
+// Read from the store each time: another session may have changed it.
+const isRouting = async ($: $) => (await $.store.get('routing')) === true
+
+async function setRouting($: $, on: boolean) {
+  try {
+    await $.store.set('routing', on)
+    await update($, routing, () => on)
+    if (on) await base($)
+    await syncContextWindow($)
+  } catch (err) {
+    await update($, error, () => String(err))
+  }
+}
+
+/** Whether `model` is the proxy's to answer; throws when the proxy cannot say. */
+async function proxyServes($: $, model: string): Promise<boolean> {
+  const lookup = () => $.http.fetch(`${origin}/admin/route?model=${encodeURIComponent(model)}`, { method: 'GET', timeoutMs: 5000 })
+  let r = origin ? await lookup().catch(() => null) : null
+  if (!r) {
+    // Not located yet, or it may have come back on another port.
+    origin = await locate($)
+    r = await lookup().catch(() => { throw new Error(`nothing answers at ${origin}; start it with \`local-proxy serve --background\``) })
+  }
+  const proxy = r.ok ? JSON.parse(r.text).proxy : undefined
+  if (typeof proxy !== 'boolean') throw new Error(`the proxy at ${origin} is too old for routing; run \`local-proxy update\` and restart it`)
+  return proxy
+}
+
+/** Answers a model request in the proxy's place. A 400 is shown as is and not retried. */
+function refusal(cause: string) {
+  const message = `local-proxy: ${cause}. This request was not sent to Anthropic; to go there directly, turn routing off in /proxy.`
+  return { value: {
+    status: 400,
+    ok: false,
+    headers: { 'content-type': 'application/json' },
+    text: JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message } }),
+  } }
+}
+
+const MODEL_REQUEST = /^https:\/\/api\.anthropic\.com(\/v1\/messages(?:\/count_tokens)?(?:\?.*)?)$/
+
+/**
+ * With routing on, sends Claude Code's own model requests to the proxy when it
+ * serves their model. One it should get but cannot is refused, never passed on.
+ */
+export const route: Hook<'http.fetch'> = async ($, e, next) => {
+  const path = next.origin.plugin === 'engine' && MODEL_REQUEST.exec(e.url)?.[1]
+  if (!path || !(await isRouting($)) || (await (launched ??= detect($)))) return next(e)
+  try {
+    if (await proxyServes($, JSON.parse(String(e.init?.body)).model)) {
+      // The engine keeps credentials to Anthropic's own origin; send no placeholder.
+      const headers = Object.fromEntries(Object.entries(e.init?.headers ?? {}).filter(([, value]) => !value.includes('[redacted]')))
+      e = { url: `${origin}/mod${path}`, init: { ...e.init, compress: undefined, headers: { ...headers, 'x-local-proxy-mod': '1' } } }
+    }
+  } catch (err) {
+    return refusal(err instanceof Error ? err.message : String(err))
+  }
+  return next(e)
 }
 
 async function api<T>($: $, method: string, path: string, body?: unknown): Promise<T> {
-  const r = await $.http.fetch(`${await base()}${path}`, {
+  const r = await $.http.fetch(`${await base($)}${path}`, {
     method,
     ...(body === undefined ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   })
@@ -244,6 +320,7 @@ let interactive = false
 
 // Published under id 'local-proxy' via `$.statusline.publish` for a status line mod to render.
 async function statusLine($: $) {
+  if (!origin || !((await launched) || (await isRouting($)))) return
   const [u, modelId, effort, rl, acc, pinned, sid] = await Promise.all([
     $.session.usage(),
     $.session.model(),
@@ -300,7 +377,7 @@ async function stream($: $) {
   streaming = true
   try {
     let buf = ''
-    for await (const { text } of $.process.spawn({ argv: ['curl', '-sN', `${await base()}/admin/events`] })) {
+    for await (const { text } of $.process.spawn({ argv: ['curl', '-sN', `${await base($)}/admin/events`] })) {
       buf += text.replace(/\r/g, '')
       let i
       while ((i = buf.indexOf('\n\n')) >= 0) {
@@ -386,12 +463,18 @@ export const register: Register = (on, options) => {
   on('engine.create', async ($, e, next) => next(e))
 
   on('session.start', async ($, e, next) => {
-    // Without a proxy connection the mod stays inert: no command, no row, no polling.
-    origin = await detect($)
-    if (!origin) return next(e)
+    interactive = e.isInteractive
+    launched = detect($)
+    origin = await launched
+    const isOn = await isRouting($).catch(() => false)
+    await update($, routing, () => isOn)
+    // An unreachable proxy is told by the panel and by each refused request.
+    if (!origin && isOn) origin = await locate($).catch(() => undefined)
+    // Headless with no proxy in play: nothing to offer, so no command either.
+    if (!origin && !interactive) return next(e)
     originalContextWindow = await $.env.get('CLAUDE_CODE_MAX_CONTEXT_TOKENS')
     contextWindowApplied = false
-    await syncContextWindow($)
+    if (origin) await syncContextWindow($)
     await $.command.register({
       name: 'proxy',
       description: 'local-proxy: no args opens the panel; otherwise runs the CLI (e.g. /proxy account)',
@@ -399,10 +482,10 @@ export const register: Register = (on, options) => {
     })
     // `-p` and SDK runs draw nothing (no panel, no status row): polling the
     // proxy there only delays their exit (e2e/claude-mod.test.ts pins this).
-    interactive = e.isInteractive
     if (interactive) {
       // Background work: a failure (proxy gone, module reloading) waits for the next tick.
-      const quietTick = () => void tick($).catch(() => {})
+      // Until something locates the proxy there is nothing to poll.
+      const quietTick = () => { if (origin) void tick($).catch(() => {}) }
       quietTick()
       $.clock.every(5000, quietTick)
     }
@@ -410,14 +493,16 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  on('http.fetch', route).catch(($, e, next) => next.called ? next(e) : refusal('the routing hook failed'))
+
   on('turn.complete', async ($, e, next) => {
     if (origin && interactive) await statusLine($)
     return next(e)
   })
 
   on('prompt.submit', async ($, e, next) => {
-    if (origin) {
-      await syncContextWindow($)
+    if (origin) await syncContextWindow($)
+    if (origin || interactive) {
       hadFocus = false
       await $.ui.close({ id: PANE })
     }
@@ -454,7 +539,13 @@ export const register: Register = (on, options) => {
     const args = e.args.trim().split(/\s+/).filter(Boolean)
     if (args.length === 0) {
       try {
+        // The config may have moved it since; a launched session's stays put.
+        if (!(await launched)) origin = undefined
+        const isOn = await isRouting($)
+        await update($, routing, () => isOn)
         await refresh($, true)
+        // Nothing to list without a proxy: open where it can be started.
+        if (!(await read($, status))) await update($, tab, () => 'Status')
         // Focused, so digits and Enter go to the panel, not the prompt; Esc closes it.
         hadFocus = false
         await $.ui.open({
@@ -485,6 +576,11 @@ export const register: Register = (on, options) => {
           catch (err) { await update($, error, () => `Session ${field} change failed: ${String(err)}`) }
         })
         return { text: `Changing session ${field} to ${argument}.` }
+      }
+      if (args[0] === 'routing') {
+        if (args.length > 2 || (args[1] && args[1] !== 'on' && args[1] !== 'off')) return { text: 'Usage: /proxy routing [on|off].' }
+        if (args[1]) await setRouting($, args[1] === 'on')
+        return { text: `Routing is ${(await isRouting($)) ? 'on' : 'off'}.` }
       }
       if (args[0] === 'default' && (args[1] === 'model' || args[1] === 'effort') && args.length <= 3) {
         const field = args[1]
@@ -522,7 +618,7 @@ export const register: Register = (on, options) => {
       void $.ui.close({ id: PANE }).catch(() => {})
     }
     const { Box, Text, Button, Input } = $.ui.resolve(e) as Elements['terminal']
-    const [current, st, err, pending] = await Promise.all([read($, tab), read($, status), read($, error), read($, confirm)])
+    const [current, st, err, pending, isOn] = await Promise.all([read($, tab), read($, status), read($, error), read($, confirm), read($, routing)])
     const rows = Math.max(3, e.props.scroll.bodyRows - 6)
 
     // Match Claude Code's compact tab strip and highlighted active tab.
@@ -543,6 +639,14 @@ export const register: Register = (on, options) => {
         ))}
       </Box>
     )
+    const routingRow = (await launched)
+      ? <Text dimColor>This session was launched through the proxy.</Text>
+      : (
+        <Box flexDirection="column">
+          <Button key="routing" label={`Routing: ${isOn ? 'on' : 'off'}`} onPress={() => setRouting($, !isOn)} />
+          <Text dimColor>{isOn ? 'Models the proxy serves go through it, in every session.' : 'Turn on to use the proxy models from a plain `claude`.'}</Text>
+        </Box>
+      )
     const kv = (k: string, v: unknown) => (
       <Box key={`kv-${k}`} flexDirection="row">
         <Box width={KEY_COLS}>
@@ -610,6 +714,7 @@ export const register: Register = (on, options) => {
           {kv('Proxy default model', st.model ?? '(first available)')}
           {kv('Proxy default effort', st.effort ?? '(client decides)')}
           {kv('Accounts', [...active, ...defaults].join(', ') || '(none)')}
+          {routingRow}
         </Box>
       ) : (
         <Box flexDirection="column" gap={0}>
@@ -629,6 +734,7 @@ export const register: Register = (on, options) => {
               await tick($)
             }}
           />
+          {routingRow}
         </Box>
       )
     } else if (current === 'Accounts') {

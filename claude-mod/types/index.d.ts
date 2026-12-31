@@ -115,6 +115,8 @@ declare module 'claude-code' {
       logs: string[]
       confirm: ProxyPending | null
       error: string | null
+      /** whether the mod sends the session's model requests to the proxy */
+      routing: boolean
     }
   }
 }
