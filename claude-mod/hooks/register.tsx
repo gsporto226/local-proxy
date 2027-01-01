@@ -9,10 +9,16 @@ const PANE = 'proxy'
 const TABS = ['Status', 'Accounts', 'Usage', 'Logs', 'Config'] as const
 const KEY_COLS = 18
 const BAR_COLS = 40
-/** The first proxy release this mod can route to, and how the panel names each state. */
-const REQUIRED_PROXY = '0.32.0'
+const REPO = 'gsporto226/local-proxy'
+/**
+ * The first proxy release this mod can route to, and the one "Install proxy"
+ * installs. AGENTS.md ("Versão do proxy fixada no mod") says when to raise it.
+ */
+export const REQUIRED_PROXY = '0.32.0'
+/** How the panel names each state. */
 const STATES: Record<ProxyState, string> = {
   absent: 'not installed',
+  installing: 'installing…',
   stopped: 'stopped',
   starting: 'starting…',
   running: 'running',
@@ -175,24 +181,31 @@ class Unavailable extends Error {
 const stateOf = (err: unknown): ProxyState => err instanceof Unavailable ? err.state : 'error'
 const messageOf = (err: unknown) => err instanceof Error ? err.message : String(err)
 
+/** The home folder, as the CLI sees it, and where the installer puts the binary in it. */
+async function places($: $) {
+  const isWindows = (await $.env.get('OS')) === 'Windows_NT'
+  const home = isWindows ? await $.env.get('USERPROFILE') : await $.env.get('HOME')
+  const dir = `${home}/.local/bin`
+  return { isWindows, home, dir, installed: `${dir}/local-proxy${isWindows ? '.exe' : ''}` }
+}
+
 /**
  * Runs the CLI from PATH, else from where the installer puts it. Never in the
  * session's directory: the CLI would take a `config.yaml` there as its own.
  */
 async function cli($: $, args: readonly string[], timeoutMs: number) {
-  const isWindows = (await $.env.get('OS')) === 'Windows_NT'
-  const home = isWindows ? await $.env.get('USERPROFILE') : await $.env.get('HOME')
-  const installed = `${home}/.local/bin/local-proxy${isWindows ? '.exe' : ''}`
+  const { home, installed } = await places($)
   for (const command of home ? ['local-proxy', installed] : ['local-proxy']) {
     // Windows runs a missing path through a shell, whose error is localized text.
     if (command === installed && !(await $.fs.exists(installed).catch(() => false))) break
     try {
       return await $.process.run([command, ...args], { timeoutMs, ...(home ? { cwd: home } : {}) })
     } catch (err) {
-      if (!/ENOENT|not found/i.test(String(err))) throw new Unavailable('error', `could not run ${command}: ${messageOf(err)}`)
+      // The installed file exists: "not found" there is its loader, missing on this system.
+      if (command === installed || !/ENOENT|not found/i.test(String(err))) throw new Unavailable('error', `could not run ${command}: ${messageOf(err)}`)
     }
   }
-  throw new Unavailable('absent', 'local-proxy is not installed (looked in PATH and in ~/.local/bin); see https://github.com/gsporto226/local-proxy')
+  throw new Unavailable('absent', 'local-proxy is not installed (looked in PATH and in ~/.local/bin); open /proxy to install it')
 }
 
 /** The configured proxy's address and whether something answers there, from the CLI: the port is its to know. */
@@ -233,8 +246,9 @@ async function note($: $, state: ProxyState, message: string | null = null) {
   await update($, error, () => message)
 }
 
-// Starts in flight: meanwhile a failed refresh says nothing new.
+// Starts and an install in flight: meanwhile a failed refresh says nothing new.
 let starting = 0
+let installing = false
 
 /**
  * Makes sure the proxy is up, starting it if it is not, and returns its
@@ -243,6 +257,7 @@ let starting = 0
  * `$.clock.sleep`, another hook's promise) ends at 10 s.
  */
 async function connect($: $): Promise<string> {
+  if (installing) throw new Unavailable('installing', 'local-proxy is still being installed; try again once /proxy shows it running')
   starting++
   try {
     const found = await locate($)
@@ -259,6 +274,63 @@ async function connect($: $): Promise<string> {
     throw err
   } finally {
     starting--
+  }
+}
+
+/** How to install the pinned release on this machine; undefined where none is published for it. */
+async function installer($: $) {
+  const [{ sysname, machine }, { isWindows, home, dir, installed }] = await Promise.all([$.session.machine(), places($)])
+  if (!home || machine !== 'x86_64' || !(isWindows || sysname === 'Linux')) return undefined
+  const tag = `v${REQUIRED_PROXY}`
+  const script = `${$.plugin.root}/scripts/install.${isWindows ? 'ps1' : 'sh'}`
+  return {
+    tag,
+    source: `https://github.com/${REPO}/releases/tag/${tag}`,
+    target: isWindows ? installed.replaceAll('/', '\\') : installed,
+    argv: isWindows
+      // Paths travel in the environment, so none needs quoting. The catch keeps the message, without PowerShell's trace.
+      ? ['powershell', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command',
+        '[Console]::OutputEncoding = [Text.Encoding]::UTF8; try { & $env:LOCAL_PROXY_INSTALL_SCRIPT -Repo $env:LOCAL_PROXY_REPO -Tag $env:LOCAL_PROXY_INSTALL_TAG -InstallDir $env:LOCAL_PROXY_INSTALL_DIR } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }']
+      : ['bash', script, tag],
+    // All set here: what the person's own environment says must not change what they confirmed.
+    env: { LOCAL_PROXY_INSTALL_SCRIPT: script, LOCAL_PROXY_INSTALL_TAG: tag, LOCAL_PROXY_INSTALL_DIR: dir, LOCAL_PROXY_REPO: REPO, LOCAL_PROXY_SKIP_VERIFY: '' },
+  }
+}
+
+async function askInstall($: $) {
+  const plan = await installer($)
+  if (plan) await ask($, {
+    install: true,
+    label: `Install local-proxy ${plan.tag}`,
+    detail: `This downloads it from ${plan.source}, checks its SHA256, writes ${plan.target} and starts it.`,
+  })
+}
+
+/** Installs the pinned release, once the person confirmed it, and starts the proxy. */
+export async function install($: $) {
+  if (installing) return
+  installing = true
+  let target: string | undefined
+  try {
+    await note($, 'installing')
+    // Another session may have installed it since the button was drawn: never replace a binary.
+    if (await locate($).then(() => false, err => stateOf(err) === 'absent')) {
+      const plan = await installer($)
+      if (!plan) throw new Error('no binary is published for this machine')
+      await note($, 'installing', `${plan.tag} to ${plan.target}`)
+      const { exitCode, stderr } = await $.process.run(plan.argv, { env: plan.env, timeoutMs: 600_000 })
+      if (exitCode !== 0) throw new Error(plain(stderr).trim() || `the installer ended with exit ${exitCode}`)
+      target = plan.target
+    }
+  } catch (err) {
+    return await note($, 'absent', `The install failed: ${messageOf(err)}`)
+  } finally {
+    installing = false
+  }
+  try {
+    await connect($)
+  } catch (err) {
+    if (target) await note($, 'error', `${target} was installed but does not start: ${messageOf(err)}`)
   }
 }
 
@@ -540,7 +612,7 @@ async function refresh($: $, full = false) {
     await note($, 'running')
   } catch (err) {
     if (changed('status', null)) await update($, status, () => null)
-    if (!starting) await note($, stateOf(err), messageOf(err))
+    if (!starting && !installing) await note($, stateOf(err), messageOf(err))
   }
   await statusLine($)
 }
@@ -938,7 +1010,7 @@ export const register: Register = (on, options) => {
       body = (
         <Box flexDirection="column" gap={0}>
           <Text bold>{pending.label}?</Text>
-          {'menu' in pending && <Text>{pending.detail}</Text>}
+          {'detail' in pending && <Text>{pending.detail}</Text>}
           <Box flexDirection="row" gap={2}>
             <Button
               key="confirm-yes"
@@ -947,6 +1019,10 @@ export const register: Register = (on, options) => {
               onPress={async () => {
                 await update($, confirm, () => null)
                 if ('menu' in pending) await setMenu($, true)
+                else if ('install' in pending) {
+                  await install($)
+                  if (origin) await tick($)
+                }
                 else await act($, pending.method, pending.path, pending.body)
                 await $.ui.invalidate('ui.render')
               }}
@@ -959,6 +1035,8 @@ export const register: Register = (on, options) => {
       const [acc, pinned, modelId, effort] = await Promise.all([read($, accounts), read($, pins), $.session.model(), read($, sessionEffort)])
       const active = Object.entries(pinned).map(([p, a]) => `${p}/${a} (pinned)`)
       const defaults = acc.filter(a => a.is_default && !pinned[a.provider]).map(a => `${a.provider}/${a.alias}`)
+      // A `-p` or SDK run has no person at the prompt: it only says how.
+      const canInstall = state === 'absent' && interactive && (await installer($))
       body = st ? (
         <Box flexDirection="column">
           <Button key="refresh" label="Refresh" plain autoFocus onPress={() => tick($)} />
@@ -976,8 +1054,11 @@ export const register: Register = (on, options) => {
       ) : (
         <Box flexDirection="column" gap={0}>
           <Text>
-            <Text color={state === 'starting' ? 'warning' : 'error'}>● {STATES[state]}</Text> <Text dimColor>{err ?? ''}</Text>
+            <Text color={state === 'starting' || state === 'installing' ? 'warning' : 'error'}>● {STATES[state]}</Text> <Text dimColor>{err ?? ''}</Text>
           </Text>
+          {state === 'absent' && (canInstall
+            ? <Button key="install" label="Install proxy" variant="primary" onPress={() => askInstall($)} />
+            : <Text>{interactive ? 'No binary is published for this machine. Install it with `cargo install local-proxy`' : 'Install it from a `claude` opened in a terminal, or by hand'}: https://github.com/{REPO}#install</Text>)}
           {(state === 'stopped' || state === 'error') && (
             <Button
               key="start"
