@@ -4,10 +4,11 @@
 // leaves the machine. Skipped where the `claude` CLI is not installed.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { basename, delimiter, dirname, join } from "node:path";
+import { basename, delimiter, join } from "node:path";
 
-import { authStorePath, BINARY, findFreePort, isolatedConfigDir, removeDir, startProxy, type ProxyHandle } from "./helpers";
+import { authStorePath, BINARY, claudeEnv, cleanEnv, findFreePort, isolatedConfigDir, removeDir, startProxy, type ProxyHandle } from "./helpers";
 import { mockConfig, startMockUpstream, type MockUpstream } from "./mock-upstream";
 
 const CLAUDE = Bun.which("claude");
@@ -17,12 +18,6 @@ const MOD = join(import.meta.dir, "..", "claude-mod");
 const FAKE_ANTHROPIC = join(import.meta.dir, "fixtures", "fake-anthropic");
 let mock: MockUpstream;
 let proxy: ProxyHandle;
-
-// Nothing of the session running the tests may leak in: its endpoint above all.
-// `Path` too: beside our `PATH` it wins on Windows, and the installed proxy would run.
-const cleanEnv = Object.fromEntries(
-  Object.entries(process.env).filter(([name]) => !/^(claude|anthropic|local_proxy)|_proxy$|^path$/i.test(name)),
-);
 
 /** One `claude -p` over `prompts`, each sent once the one before is answered. */
 async function session(prompts: string[], env: Record<string, string> = {}, args: string[] = [], plugins = [MOD, FAKE_ANTHROPIC]) {
@@ -35,14 +30,7 @@ async function session(prompts: string[], env: Record<string, string> = {}, args
     ],
     {
       cwd: claudeDir,
-      env: {
-        ...cleanEnv,
-        ...isolatedEnv,
-        PATH: `${dirname(BINARY)}${delimiter}${process.env.PATH}`,
-        CLAUDE_CONFIG_DIR: claudeDir,
-        ANTHROPIC_API_KEY: "test-only",
-        ...env,
-      },
+      env: claudeEnv(claudeDir, { ...isolatedEnv, ...env }),
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
@@ -156,6 +144,27 @@ describe.skipIf(!CLAUDE)("e2e: routing from the mod", () => {
     expect(JSON.stringify(mock.requests().at(-1)!.body).length).toBeGreaterThan(5 * 1024 * 1024);
   }, 90_000);
 
+  test("a proxy that goes away with the request fails it once, with the cause", async () => {
+    let posts = 0;
+    const dying = createServer((socket) => socket.on("error", () => {}).on("data", (chunk) => {
+      const line = chunk.toString().split("\r\n", 1)[0]!;
+      if (line.startsWith("GET ")) {
+        const body = JSON.stringify({ proxy: true, version: "99.0.0" });
+        socket.end(`HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: ${body.length}\r\nconnection: close\r\n\r\n${body}`);
+      } else {
+        if (line.startsWith("POST /mod/v1/messages")) posts++;
+        socket.destroy();
+      }
+    }));
+    await new Promise<void>((resolve) => dying.listen(0, "127.0.0.1", resolve));
+    const { answers, output } = await session(["hi"], { LOCAL_PROXY_PORT: String((dying.address() as AddressInfo).port) }, ["--model", "gpt-via-anthropic"]);
+    dying.close();
+    expect(answers[0], output).toContain("went away before it answered");
+    expect(output).not.toContain("REACHED-ANTHROPIC");
+    expect(output).not.toContain("api_retry");
+    expect(posts).toBe(1);
+  }, 90_000);
+
   test("a session launched through the proxy is not intercepted", async () => {
     const { answers, output } = await session(["hi"], { HTTPS_PROXY: proxy.base }, ["--model", "gpt-via-anthropic"]);
     expect(answers, output).toEqual(["REACHED-ANTHROPIC"]);
@@ -202,12 +211,15 @@ describe.skipIf(!CLAUDE)("e2e: routing from the mod", () => {
     expect(await servingPid()).toBe(pid);
   }, 200_000);
 
-  test("with routing off nothing is started", async () => {
+  test("with routing off nothing is started, Claude's own aliases work and a bare proxy id is refused", async () => {
     await stop();
     const off = mkdtempSync(join(tmpdir(), "claude-routing-off-"));
-    const { answers, output } = await session(["hi"], { CLAUDE_CONFIG_DIR: off }, ["--model", "claude-sonnet-4-5"]);
+    const aliases = ["opus", "sonnet", "haiku", "opusplan", "best", "default"];
+    const { answers, output } = await session(["hi", ...aliases.flatMap((alias) => [`/model ${alias}`, "hi"])], { CLAUDE_CONFIG_DIR: off }, ["--model", "claude-sonnet-4-5"]);
+    expect(answers.filter((_, i) => i % 2 === 0), output).toEqual(Array(aliases.length + 1).fill("REACHED-ANTHROPIC"));
+    const refused = await session(["hi"], { CLAUDE_CONFIG_DIR: off }, ["--model", "gpt-via-anthropic"]);
+    expect(refused.answers[0], refused.output).toContain("gpt-via-anthropic is a proxy model and routing is off");
     await removeDir(off);
-    expect(answers, output).toEqual(["REACHED-ANTHROPIC"]);
     expect(await servingPid()).toBeUndefined();
   }, 90_000);
 
