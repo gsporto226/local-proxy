@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
-import { cacheTokenText, formatResetTime, fuzzyMatch, meter, plain, providerOrder, route, tailFit } from './register'
+import { cacheTokenText, formatResetTime, fuzzyMatch, menuSettings, meter, plain, providerOrder, route, tailFit } from './register'
 
 const BASE = 'http://127.0.0.1:9999'
 const ROUTES: Record<string, unknown> = {
@@ -56,7 +56,7 @@ const ROUTES: Record<string, unknown> = {
  * Mocks the proxy's HTTP API, the clock, env, session and the SSE child; records
  * each call and each registered command. `baseUrl` is Claude's ANTHROPIC_BASE_URL.
  */
-function mockProxy(on: On, opts: { sse?: string[]; baseUrl?: string; routes?: Record<string, unknown>; env?: Record<string, string>; model?: () => string; contextDown?: () => boolean; store?: Record<string, unknown>; stdout?: string; run?: (command: string, cwd?: string) => { exitCode?: number; stdout?: string; stderr?: string } | string | Promise<object>; down?: () => boolean; installed?: boolean } = {}) {
+function mockProxy(on: On, opts: { sse?: string[]; baseUrl?: string; routes?: Record<string, unknown>; env?: Record<string, string>; model?: () => string; contextDown?: () => boolean; store?: Record<string, unknown>; stdout?: string; run?: (command: string, cwd?: string) => { exitCode?: number; stdout?: string; stderr?: string } | string | Promise<object>; down?: () => boolean; installed?: boolean; hasDisk?: boolean } = {}) {
   const spawned: string[] = []
   mock.store(on, opts.store)
   on('process.run', async ($, e: any) => {
@@ -65,7 +65,8 @@ function mockProxy(on: On, opts: { sse?: string[]; baseUrl?: string; routes?: Re
     if (typeof ran === 'string') return { deny: ran }
     return { value: { exitCode: 0, stdout: opts.stdout ?? JSON.stringify({ state: 'running', address: BASE, version: '0.32.0' }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false, ...ran } }
   })
-  on('fs.exists', () => ({ value: opts.installed ?? false }))
+  // `mockFiles` answers fs events itself; an event is hooked once per test.
+  if (!opts.hasDisk) on('fs.exists', () => ({ value: opts.installed ?? false }))
   const calls: string[] = []
   const commands: string[] = []
   const nativeCommands: string[] = []
@@ -668,6 +669,154 @@ test('a request the mod cannot route is refused with the cause, never sent', asy
     expect(value.status).toBe(400)
     expect(JSON.parse(value.text).error.message).toMatch(cause)
   }
+})
+
+test('with routing off, a proxy model is refused with what to do about it', async () => {
+  for (const model of ['claude-opus-5-5+openai/gpt-x', 'anthropic:gpt-x', 'openai/gpt-x']) {
+    const { sent, value } = await send(model, { on: false })
+    expect(sent).toBeUndefined()
+    expect(value.status).toBe(400)
+    const { message } = JSON.parse(value.text).error
+    expect(message).toContain('gpt-x is a proxy model and routing is off')
+    expect(message).toContain('/proxy routing on')
+  }
+  expect((await send(undefined, { on: false })).sent?.url).toBe(MESSAGES)
+})
+
+const CATALOG = [{ id: 'anthropic:openai/gpt-x', display_name: 'openai/gpt-x' }, { id: 'anthropic/claude-y', display_name: 'anthropic/claude-y' }]
+const ROWS = [
+  { model: 'claude-opus-5-5+openai/gpt-x', label: 'openai/gpt-x', description: 'local-proxy' },
+  { model: 'claude-opus-5-5+anthropic/claude-y', label: 'anthropic/claude-y', description: 'local-proxy' },
+]
+
+test('the menu rows join the settings and leave them as they were', () => {
+  const own = { model: 'my-model', label: 'Mine' }
+  for (const text of [
+    '{}',
+    '{\n  "env": { "A": "é" },\n  "model": "opus"\n}\n'.replace('{ "A": "é" }', '{\n    "A": "é"\n  }'),
+    JSON.stringify({ hooks: {}, modelPicker: { options: [own], replaceBuiltInOptions: true }, z: 1 }, null, '\t').replaceAll('\n', '\r\n'),
+  ]) {
+    const before = JSON.parse(text)
+    const added = menuSettings(text, CATALOG)
+    const { modelPicker, ...rest } = JSON.parse(added)
+    const { modelPicker: had, ...others } = before
+    expect(rest).toEqual(others)
+    expect(modelPicker).toEqual({ ...had, options: [...(had?.options ?? []), ...ROWS] })
+    expect(menuSettings(added, CATALOG)).toBe(added)
+    // A changed catalog replaces the mod's rows only.
+    expect(JSON.parse(menuSettings(added, CATALOG.slice(1))).modelPicker.options).toEqual([...(had?.options ?? []), ROWS[1]])
+    expect(menuSettings(added, [])).toBe(text)
+  }
+})
+
+test('a row the person wrote is neither doubled nor removed', () => {
+  const text = JSON.stringify({ modelPicker: { options: [{ model: 'claude-opus-5-5+openai/gpt-x', label: 'my name' }] } }, null, 2)
+  const added = menuSettings(text, CATALOG)
+  expect(JSON.parse(added).modelPicker.options).toEqual([{ model: 'claude-opus-5-5+openai/gpt-x', label: 'my name' }, ROWS[1]])
+  expect(menuSettings(added, [])).toBe(text)
+})
+
+test('settings the mod cannot read whole are refused', () => {
+  for (const text of ['', '{ // note\n}', '[]', 'null', '{"modelPicker":[]}', '{"modelPicker":{"options":{}}}', '{"a":"\uFFFD"}']) {
+    expect(() => menuSettings(text, CATALOG)).toThrow()
+  }
+})
+
+/** An in-memory disk under the mod; `beforeRename` stands for another writer. */
+function mockFiles(on: On, files: Record<string, string>, opts: { beforeRename?: () => void; failWrite?: boolean } = {}) {
+  // The engine hands hooks absolute paths, with a drive on Windows.
+  const at = (path: string) => path.replace(/^[A-Z]:/i, '').replaceAll('\\', '/')
+  const version = (path: string) => Array.from(files[path] ?? '').reduce((n, c) => (n * 31 + c.charCodeAt(0)) >>> 0, 1)
+  on('fs.exists', ($, e) => ({ value: at(e.path) in files }))
+  on('fs.stat', ($, e) => ({ value: { kind: 'file' as const, size: 1, mtimeMs: 1, isLink: false, realPath: at(e.path), version: version(at(e.path)) } }) as never)
+  on('fs.read', ($, e) => ({ value: files[at(e.path)] }) as never)
+  on('fs.write', ($, e) => {
+    files[at(e.path)] = opts.failWrite ? e.text.slice(0, 5) : e.text
+    if (opts.failWrite) return { deny: 'ENOSPC' } as never
+    opts.beforeRename?.()
+    return { value: undefined } as never
+  })
+  on('fs.remove', ($, e) => { delete files[at(e.path)]; return { value: undefined } as never })
+  on('fs.rename', ($, e) => { files[at(e.to)] = files[at(e.from)] ?? ''; delete files[at(e.from)]; return { value: undefined } })
+}
+
+const SETTINGS = '/cfg/settings.json'
+const menuProxy = (on: On, routes: Record<string, unknown> = {}) =>
+  mockProxy(on, { hasDisk: true, baseUrl: '', env: { CLAUDE_CONFIG_DIR: '/cfg' }, routes: { ...ROUTES, 'GET /v1/models': { data: CATALOG }, ...routes } })
+async function menuPanel($: Dollar) {
+  await start($)
+  await $.command.run(run(''))
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-Status' })
+  return ui
+}
+
+test('the panel writes the /model rows only once confirmed, and takes them back', async ($, on) => {
+  const text = '{\n  "model": "opus"\n}'
+  const files: Record<string, string> = { [SETTINGS]: text }
+  mockFiles(on, files)
+  menuProxy(on)
+  const ui = await menuPanel($)
+  await ui.press({ key: 'menu' })
+  expect(await ui.find({ text: /modelPicker/ })).toBeDefined()
+  expect(await ui.find({ text: /\/cfg\/settings\.json/ })).toBeDefined()
+  await ui.press({ key: 'confirm-no' })
+  expect(files).toEqual({ [SETTINGS]: text })
+  await ui.press({ key: 'menu' })
+  await ui.press({ key: 'confirm-yes' })
+  expect(Object.keys(files)).toEqual([SETTINGS])
+  expect(JSON.parse(files[SETTINGS]!)).toEqual({ model: 'opus', modelPicker: { options: ROWS } })
+  await ui.press({ key: 'menu' })
+  expect(files).toEqual({ [SETTINGS]: text })
+})
+
+test('the panel tells a changed catalog and updates the rows', async ($, on) => {
+  const files: Record<string, string> = { [SETTINGS]: menuSettings('{}', CATALOG.slice(1)) }
+  mockFiles(on, files)
+  menuProxy(on)
+  const ui = await menuPanel($)
+  expect(await ui.find({ text: /catalog changed/ })).toBeDefined()
+  await ui.press({ key: 'menu-update' })
+  expect(JSON.parse(files[SETTINGS]!).modelPicker.options).toEqual(ROWS)
+  expect(await ui.find({ text: /catalog changed/ })).toBeUndefined()
+})
+
+test('no settings file yet: one is created', async ($, on) => {
+  const files: Record<string, string> = {}
+  mockFiles(on, files)
+  menuProxy(on)
+  const ui = await menuPanel($)
+  await ui.press({ key: 'menu' })
+  await ui.press({ key: 'confirm-yes' })
+  expect(JSON.parse(files[SETTINGS]!)).toEqual({ modelPicker: { options: ROWS } })
+})
+
+for (const [name, before, opts, routes, told, isRefusedFirst] of [
+  ['a failed write', '{"a":1}', { failWrite: true }, {}, /ENOSPC/],
+  ['a file that does not parse', '{ // note\n}', {}, {}, /not valid JSON/],
+  ['an empty catalog', '{"a":1}', {}, { 'GET /v1/models': { data: [] } }, /no models/, true],
+] as const) {
+  test(`${name} leaves the settings as they were and says so`, async ($, on) => {
+    const files: Record<string, string> = { [SETTINGS]: before }
+    mockFiles(on, files, opts)
+    menuProxy(on, routes)
+    const ui = await menuPanel($)
+    await ui.press({ key: 'menu' })
+    if (!isRefusedFirst) await ui.press({ key: 'confirm-yes' })
+    expect(files).toEqual({ [SETTINGS]: before })
+    expect(await ui.find({ text: told })).toBeDefined()
+  })
+}
+
+test('settings changed by someone else meanwhile are not overwritten', async ($, on) => {
+  const files: Record<string, string> = { [SETTINGS]: '{}' }
+  mockFiles(on, files, { beforeRename: () => { files[SETTINGS] = '{"theirs":1}' } })
+  menuProxy(on)
+  const ui = await menuPanel($)
+  await ui.press({ key: 'menu' })
+  await ui.press({ key: 'confirm-yes' })
+  expect(files).toEqual({ [SETTINGS]: '{"theirs":1}' })
+  expect(await ui.find({ text: /changed meanwhile/ })).toBeDefined()
 })
 
 test('forward launch: the mod finds the proxy through HTTPS_PROXY', { plugins: [STATUSLINE] }, async ($, on) => {

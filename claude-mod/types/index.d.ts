@@ -89,7 +89,12 @@ export type ProxyStatusline = {
   thinking: { requested: string | null; upstream: string } | null
 }
 /** An admin call waiting on the person's confirmation. */
-export type ProxyPending = { label: string; method: string; path: string; body?: unknown }
+export type ProxyPending =
+  | { label: string; method: string; path: string; body?: unknown }
+  /** adding the proxy's models to `/model`, which writes the person's settings */
+  | { label: string; detail: string; menu: true }
+/** The mod's rows in the `/model` menu; `isStale` once the proxy's catalog differs from them. */
+export type ProxyMenu = { rows: number; isStale: boolean }
 
 /** The noun a status line mod adds to `$` in engine.create. */
 export type Statusline = {
@@ -120,6 +125,7 @@ declare module 'claude-code' {
       proxyState: ProxyState
       /** whether the mod sends the session's model requests to the proxy */
       routing: boolean
+      menu: ProxyMenu
     }
   }
 }
