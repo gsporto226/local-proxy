@@ -1,4 +1,6 @@
 export type ProxyStatus = { version: string; port: number; pid: number; model: string | null; effort: string | null }
+/** What the panel says about the proxy; `incompatible`: too old for this mod. */
+export type ProxyState = 'absent' | 'stopped' | 'starting' | 'running' | 'incompatible' | 'error'
 export type SessionEffort = { model: string; value: string; source: 'selection' | 'request'; upstream: string | null } | null
 export type ProxyAccount = { provider: string; alias: string; is_default: boolean }
 export type ProxyRateLimits = { h5: number | null; week: number | null }
@@ -115,6 +117,7 @@ declare module 'claude-code' {
       logs: string[]
       confirm: ProxyPending | null
       error: string | null
+      proxyState: ProxyState
       /** whether the mod sends the session's model requests to the proxy */
       routing: boolean
     }

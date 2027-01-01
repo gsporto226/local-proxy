@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { Elements, EngineInterface, Hook, Register } from 'claude-code'
 
-import type { AccountUsageResult, CacheDiagnostic, ProxyAccount, ProxyCacheStats, ProxyPending, ProxyRateLimits, ProxyStats, ProxyStatsWindow, ProxyStatus, ProxyStatusline } from '../types'
+import type { AccountUsageResult, CacheDiagnostic, ProxyAccount, ProxyCacheStats, ProxyPending, ProxyRateLimits, ProxyState, ProxyStats, ProxyStatsWindow, ProxyStatus, ProxyStatusline } from '../types'
 
 type $ = EngineInterface
 
@@ -9,6 +9,16 @@ const PANE = 'proxy'
 const TABS = ['Status', 'Accounts', 'Usage', 'Logs', 'Config'] as const
 const KEY_COLS = 18
 const BAR_COLS = 40
+/** The first proxy release this mod can route to, and how the panel names each state. */
+const REQUIRED_PROXY = '0.32.0'
+const STATES: Record<ProxyState, string> = {
+  absent: 'not installed',
+  stopped: 'stopped',
+  starting: 'starting…',
+  running: 'running',
+  incompatible: 'incompatible',
+  error: 'error',
+}
 
 /** Block meter like Claude's /usage bars: eighths for a smooth edge. */
 export function meter(pct: number, cols: number) {
@@ -105,6 +115,7 @@ const rate = atom({ plugin: 'local-proxy', key: 'rate' } as const, null)
 const logs = atom({ plugin: 'local-proxy', key: 'logs' } as const, [])
 const confirm = atom({ plugin: 'local-proxy', key: 'confirm' } as const, null)
 const error = atom({ plugin: 'local-proxy', key: 'error' } as const, null)
+const proxyState = atom({ plugin: 'local-proxy', key: 'proxyState' } as const, 'stopped')
 const routing = atom({ plugin: 'local-proxy', key: 'routing' } as const, false)
 const accountFilter = atom({ plugin: 'local-proxy', key: 'accountFilter' } as const, '')
 
@@ -154,19 +165,100 @@ async function detect($: $) {
   return r?.ok && JSON.parse(r.text || '{}').version ? url.origin : undefined
 }
 
-/** The configured proxy's address, from the CLI: up or not, the port is its to know. */
+/** Why the proxy cannot be used: the state the panel shows, and the cause with what to do. */
+class Unavailable extends Error {
+  constructor(readonly state: ProxyState, message: string) {
+    super(message)
+  }
+}
+const stateOf = (err: unknown): ProxyState => err instanceof Unavailable ? err.state : 'error'
+const messageOf = (err: unknown) => err instanceof Error ? err.message : String(err)
+
+/**
+ * Runs the CLI from PATH, else from where the installer puts it. Never in the
+ * session's directory: the CLI would take a `config.yaml` there as its own.
+ */
+async function cli($: $, args: readonly string[], timeoutMs: number) {
+  const isWindows = (await $.env.get('OS')) === 'Windows_NT'
+  const home = isWindows ? await $.env.get('USERPROFILE') : await $.env.get('HOME')
+  const installed = `${home}/.local/bin/local-proxy${isWindows ? '.exe' : ''}`
+  for (const command of home ? ['local-proxy', installed] : ['local-proxy']) {
+    // Windows runs a missing path through a shell, whose error is localized text.
+    if (command === installed && !(await $.fs.exists(installed).catch(() => false))) break
+    try {
+      return await $.process.run([command, ...args], { timeoutMs, ...(home ? { cwd: home } : {}) })
+    } catch (err) {
+      if (!/ENOENT|not found/i.test(String(err))) throw new Unavailable('error', `could not run ${command}: ${messageOf(err)}`)
+    }
+  }
+  throw new Unavailable('absent', 'local-proxy is not installed (looked in PATH and in ~/.local/bin); see https://github.com/gsporto226/local-proxy')
+}
+
+/** The configured proxy's address and whether something answers there, from the CLI: the port is its to know. */
 async function locate($: $) {
-  const { stdout } = await $.process.run(['local-proxy', 'status', '--json'], { timeoutMs: 10_000 })
-    .catch(err => { throw new Error(`could not run local-proxy (${String(err)})`) })
+  const { exitCode, stdout, stderr } = await cli($, ['status', '--json'], 10_000)
   try {
-    return new URL(JSON.parse(stdout).address).origin
+    const { address, state } = JSON.parse(stdout)
+    return { origin: new URL(address).origin, isRunning: state === 'running' }
   } catch {
-    throw new Error('the installed local-proxy is too old for routing; run `local-proxy update`')
+    // A release from before `--json` rejects it by name.
+    if (exitCode !== 0 && !stderr.includes('--json')) throw new Unavailable('error', plain(stderr).trim() || `local-proxy status: exit ${exitCode}`)
+    throw new Unavailable('incompatible', `the installed local-proxy is too old: this mod needs ${REQUIRED_PROXY} or newer. Run \`local-proxy update\``)
   }
 }
 
 async function base($: $) {
-  return origin ??= await locate($)
+  return origin ??= (await locate($)).origin
+}
+
+/** Whether the proxy at `at` serves `model`; throws when it cannot say. */
+async function askRoute($: $, at: string, model: string): Promise<boolean> {
+  const get = async (path: string) => {
+    const r = await $.http.fetch(at + path, { method: 'GET', timeoutMs: 5000 })
+      .catch(() => { throw new Unavailable('stopped', `nothing answers at ${at}; start it with \`local-proxy serve --background\``) })
+    try { return JSON.parse(r.text) ?? {} } catch { return {} }
+  }
+  const { proxy } = await get(`/admin/route?model=${encodeURIComponent(model)}`)
+  if (typeof proxy === 'boolean') return proxy
+  // ponytail: a proxy is new enough when it has this route; compare versions once a release breaks the mod some other way.
+  const { version } = await get('/admin/status')
+  throw version
+    ? new Unavailable('incompatible', `the proxy at ${at} is ${version}, too old: this mod needs ${REQUIRED_PROXY} or newer. Run \`local-proxy update\`, then \`local-proxy stop\``)
+    : new Unavailable('error', `another program answers at ${at}; change \`server.port\` in the local-proxy config`)
+}
+
+async function note($: $, state: ProxyState, message: string | null = null) {
+  if (changed('proxyState', state)) await update($, proxyState, () => state)
+  await update($, error, () => message)
+}
+
+// Starts in flight: meanwhile a failed refresh says nothing new.
+let starting = 0
+
+/**
+ * Makes sure the proxy is up, starting it if it is not, and returns its
+ * address. `serve --background` returns once the shared proxy answers, whoever
+ * started it, so the whole wait is a `$` call: a hook's own time (a
+ * `$.clock.sleep`, another hook's promise) ends at 10 s.
+ */
+async function connect($: $): Promise<string> {
+  starting++
+  try {
+    const found = await locate($)
+    if (!found.isRunning) {
+      await note($, 'starting')
+      const { exitCode, stderr } = await cli($, ['serve', '--background'], 45_000)
+      if (exitCode !== 0) throw new Unavailable('error', plain(stderr).trim() || `local-proxy serve: exit ${exitCode}`)
+    }
+    await askRoute($, found.origin, 'probe')
+    await note($, 'running')
+    return origin = found.origin
+  } catch (err) {
+    await note($, stateOf(err), messageOf(err))
+    throw err
+  } finally {
+    starting--
+  }
 }
 
 // Read from the store each time: another session may have changed it.
@@ -176,25 +268,29 @@ async function setRouting($: $, on: boolean) {
   try {
     await $.store.set('routing', on)
     await update($, routing, () => on)
-    if (on) await base($)
+    if (on && !(await launched)) {
+      await connect($)
+      await refresh($, true)
+    }
     await syncContextWindow($)
   } catch (err) {
-    await update($, error, () => String(err))
+    await update($, error, () => messageOf(err))
   }
 }
 
-/** Whether `model` is the proxy's to answer; throws when the proxy cannot say. */
-async function proxyServes($: $, model: string): Promise<boolean> {
-  const lookup = () => $.http.fetch(`${origin}/admin/route?model=${encodeURIComponent(model)}`, { method: 'GET', timeoutMs: 5000 })
-  let r = origin ? await lookup().catch(() => null) : null
-  if (!r) {
-    // Not located yet, or it may have come back on another port.
-    origin = await locate($)
-    r = await lookup().catch(() => { throw new Error(`nothing answers at ${origin}; start it with \`local-proxy serve --background\``) })
+/** The proxy's address when `model` is its to answer; starts it if it is down, throws when it cannot say. */
+async function proxyServes($: $, model: string): Promise<string | undefined> {
+  if (origin) {
+    const at = origin
+    try {
+      return await askRoute($, at, model) ? at : undefined
+    } catch (err) {
+      // It may have stopped, or come back on another port.
+      if (stateOf(err) !== 'stopped') throw err
+    }
   }
-  const proxy = r.ok ? JSON.parse(r.text).proxy : undefined
-  if (typeof proxy !== 'boolean') throw new Error(`the proxy at ${origin} is too old for routing; run \`local-proxy update\` and restart it`)
-  return proxy
+  const at = await connect($)
+  return await askRoute($, at, model) ? at : undefined
 }
 
 /** Answers a model request in the proxy's place. A 400 is shown as is and not retried. */
@@ -218,22 +314,24 @@ export const route: Hook<'http.fetch'> = async ($, e, next) => {
   const path = next.origin.plugin === 'engine' && MODEL_REQUEST.exec(e.url)?.[1]
   if (!path || !(await isRouting($)) || (await (launched ??= detect($)))) return next(e)
   try {
-    if (await proxyServes($, JSON.parse(String(e.init?.body)).model)) {
+    const at = await proxyServes($, JSON.parse(String(e.init?.body)).model)
+    if (at) {
       // The engine keeps credentials to Anthropic's own origin; send no placeholder.
       const headers = Object.fromEntries(Object.entries(e.init?.headers ?? {}).filter(([, value]) => !value.includes('[redacted]')))
-      e = { url: `${origin}/mod${path}`, init: { ...e.init, compress: undefined, headers: { ...headers, 'x-local-proxy-mod': '1' } } }
+      e = { url: `${at}/mod${path}`, init: { ...e.init, compress: undefined, headers: { ...headers, 'x-local-proxy-mod': '1' } } }
     }
   } catch (err) {
-    return refusal(err instanceof Error ? err.message : String(err))
+    return refusal(messageOf(err))
   }
   return next(e)
 }
 
 async function api<T>($: $, method: string, path: string, body?: unknown): Promise<T> {
-  const r = await $.http.fetch(`${await base($)}${path}`, {
+  const at = await base($)
+  const r = await $.http.fetch(at + path, {
     method,
     ...(body === undefined ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
-  })
+  }).catch(() => { throw new Unavailable('stopped', `nothing answers at ${at}`) })
   const data = r.text ? JSON.parse(r.text) : null
   if (!r.ok) throw new Error(data?.error ?? `HTTP ${r.status}`)
   return data as T
@@ -272,6 +370,7 @@ function changed(key: string, value: unknown) {
  */
 async function refresh($: $, full = false) {
   try {
+    if (!(await launched)) await askRoute($, await base($), 'probe')
     const sid = await $.session.id()
     const selectedWindow = await read($, win)
     const statsPath = selectedWindow === 'session'
@@ -293,10 +392,10 @@ async function refresh($: $, full = false) {
     if (acc && changed('accounts', acc)) await update($, accounts, () => acc)
     if (mod && changed('models', mod)) await update($, models, () => mod)
     if (accountUsage && changed('usage', accountUsage)) await update($, usage, () => accountUsage)
-    await update($, error, () => null)
+    await note($, 'running')
   } catch (err) {
     if (changed('status', null)) await update($, status, () => null)
-    await update($, error, () => String(err))
+    if (!starting) await note($, stateOf(err), messageOf(err))
   }
   await statusLine($)
 }
@@ -468,10 +567,8 @@ export const register: Register = (on, options) => {
     origin = await launched
     const isOn = await isRouting($).catch(() => false)
     await update($, routing, () => isOn)
-    // An unreachable proxy is told by the panel and by each refused request.
-    if (!origin && isOn) origin = await locate($).catch(() => undefined)
     // Headless with no proxy in play: nothing to offer, so no command either.
-    if (!origin && !interactive) return next(e)
+    if (!origin && !isOn && !interactive) return next(e)
     originalContextWindow = await $.env.get('CLAUDE_CODE_MAX_CONTEXT_TOKENS')
     contextWindowApplied = false
     if (origin) await syncContextWindow($)
@@ -488,6 +585,11 @@ export const register: Register = (on, options) => {
       const quietTick = () => { if (origin) void tick($).catch(() => {}) }
       quietTick()
       $.clock.every(5000, quietTick)
+      if (!origin && isOn) void connect($).then(() => syncContextWindow($)).then(quietTick).catch(() => {})
+    } else if (!origin && isOn) {
+      // The first request follows at once and would wait anyway. A failure is
+      // told by the panel and by each refused request.
+      await connect($).then(() => syncContextWindow($)).catch(() => {})
     }
 
     return next(e)
@@ -593,11 +695,11 @@ export const register: Register = (on, options) => {
         return { text: result.message }
       }
       if (args[0] === 'model' || args[0] === 'effort' || args[0] === 'default') return { text: 'Usage: /proxy model|effort [value|clear], or /proxy default model|effort [value|clear].' }
-      const { exitCode, stdout, stderr } = await $.process.run(['local-proxy', ...args], { timeoutMs: 60_000 })
+      const { exitCode, stdout, stderr } = await cli($, args, 60_000)
       const out = [stdout.trimEnd(), stderr.trimEnd()].filter(Boolean).join('\n')
       return { text: exitCode === 0 ? out || '(no output)' : `${out}\n(exit ${exitCode})` }
     } catch (err) {
-      return { text: `local-proxy failed to run: ${String(err)}` }
+      return { text: `local-proxy failed to run: ${messageOf(err)}` }
     }
   })
 
@@ -618,7 +720,8 @@ export const register: Register = (on, options) => {
       void $.ui.close({ id: PANE }).catch(() => {})
     }
     const { Box, Text, Button, Input } = $.ui.resolve(e) as Elements['terminal']
-    const [current, st, err, pending, isOn] = await Promise.all([read($, tab), read($, status), read($, error), read($, confirm), read($, routing)])
+    const [current, latest, err, pending, isOn, state] = await Promise.all([read($, tab), read($, status), read($, error), read($, confirm), read($, routing), read($, proxyState)])
+    const st = state === 'running' ? latest : null
     const rows = Math.max(3, e.props.scroll.bodyRows - 6)
 
     // Match Claude Code's compact tab strip and highlighted active tab.
@@ -719,21 +822,19 @@ export const register: Register = (on, options) => {
       ) : (
         <Box flexDirection="column" gap={0}>
           <Text>
-            <Text color="error">● down</Text> <Text dimColor>{err ?? ''}</Text>
+            <Text color={state === 'starting' ? 'warning' : 'error'}>● {STATES[state]}</Text> <Text dimColor>{err ?? ''}</Text>
           </Text>
-          <Button
-            key="start"
-            label="Start proxy"
-            variant="primary"
-            onPress={async () => {
-              const r = await $.process.run(['local-proxy', 'serve', '--background'], { timeoutMs: 30_000 }).catch(x => ({
-                exitCode: 1,
-                stderr: String(x),
-              }))
-              if (r.exitCode !== 0) await update($, error, () => r.stderr.trim() || `exit ${r.exitCode}`)
-              await tick($)
-            }}
-          />
+          {(state === 'stopped' || state === 'error') && (
+            <Button
+              key="start"
+              label="Start proxy"
+              variant="primary"
+              onPress={async () => {
+                await connect($).catch(() => {})
+                if (origin) await tick($)
+              }}
+            />
+          )}
           {routingRow}
         </Box>
       )

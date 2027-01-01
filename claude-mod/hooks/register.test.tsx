@@ -56,13 +56,16 @@ const ROUTES: Record<string, unknown> = {
  * Mocks the proxy's HTTP API, the clock, env, session and the SSE child; records
  * each call and each registered command. `baseUrl` is Claude's ANTHROPIC_BASE_URL.
  */
-function mockProxy(on: On, opts: { sse?: string[]; baseUrl?: string; routes?: Record<string, unknown>; env?: Record<string, string>; model?: () => string; contextDown?: () => boolean; store?: Record<string, unknown>; stdout?: string } = {}) {
+function mockProxy(on: On, opts: { sse?: string[]; baseUrl?: string; routes?: Record<string, unknown>; env?: Record<string, string>; model?: () => string; contextDown?: () => boolean; store?: Record<string, unknown>; stdout?: string; run?: (command: string, cwd?: string) => { exitCode?: number; stdout?: string; stderr?: string } | string | Promise<object>; down?: () => boolean; installed?: boolean } = {}) {
   const spawned: string[] = []
   mock.store(on, opts.store)
-  on('process.run', ($, e) => {
+  on('process.run', async ($, e: any) => {
     spawned.push(e.argv.join(' '))
-    return { value: { exitCode: 0, stdout: opts.stdout ?? JSON.stringify({ state: 'running', address: BASE, version: '0.32.0' }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    const ran = await opts.run?.(e.argv.join(' '), e.init?.cwd)
+    if (typeof ran === 'string') return { deny: ran }
+    return { value: { exitCode: 0, stdout: opts.stdout ?? JSON.stringify({ state: 'running', address: BASE, version: '0.32.0' }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false, ...ran } }
   })
+  on('fs.exists', () => ({ value: opts.installed ?? false }))
   const calls: string[] = []
   const commands: string[] = []
   const nativeCommands: string[] = []
@@ -75,6 +78,7 @@ function mockProxy(on: On, opts: { sse?: string[]; baseUrl?: string; routes?: Re
   on('http.fetch', ($, e) => {
     const key = `${e.init?.method ?? 'GET'} ${e.url.replace(BASE, '')}`
     calls.push(e.init?.body ? `${key} ${e.init.body}` : key)
+    if (opts.down?.()) return { deny: 'ECONNREFUSED' }
     if (key.startsWith('GET /admin/model-context?') && opts.contextDown?.()) return { value: { status: 503, ok: false, headers: {}, text: '{}' } }
     if (e.init?.method === 'PUT' && (key === 'PUT /admin/model' || key === 'PUT /admin/effort')) {
       const field = key.endsWith('model') ? 'model' : 'effort'
@@ -462,7 +466,7 @@ test('a headless session without a proxy stays inert', async ($, on) => {
   expect([commands, calls, spawned]).toEqual([[], [], []])
 })
 
-const ROUTED = { ...ROUTES, 'GET /admin/route?model=openai%2Fgpt-x': { proxy: true }, 'GET /admin/route?model=claude-haiku-4-5': { proxy: false } }
+const ROUTED = { ...ROUTES, 'GET /admin/route?model=probe': { proxy: false }, 'GET /admin/route?model=anthropic%3Aopenai%2Fgpt-x': { proxy: true }, 'GET /admin/route?model=openai%2Fgpt-x': { proxy: true }, 'GET /admin/route?model=claude-haiku-4-5': { proxy: false } }
 
 test('routing is off until the panel turns it on, and the choice is stored', async ($, on) => {
   mockProxy(on, { baseUrl: '', routes: ROUTED })
@@ -489,11 +493,91 @@ test('/proxy routing sets and reports the stored choice', async ($, on) => {
 })
 
 test('with routing stored on, a new session connects to the configured address', async ($, on) => {
-  const { calls, spawned } = mockProxy(on, { baseUrl: '', routes: ROUTED, store: { routing: true } })
+  const { calls, spawned, clock } = mockProxy(on, { baseUrl: '', routes: ROUTED, store: { routing: true } })
   await start($)
+  await clock.settle()
   expect(spawned).toEqual(['local-proxy status --json'])
   expect(calls).toContain('GET /admin/route?model=anthropic%3Aopenai%2Fgpt-x')
 })
+
+/** A machine whose proxy runs once `serve --background` returned. */
+function stoppedMachine(serve: () => object | Promise<object> = () => ({})) {
+  let up = false
+  return {
+    baseUrl: '',
+    routes: ROUTED,
+    down: () => !up,
+    run: async (command: string) => {
+      if (command.endsWith('status --json')) return { stdout: JSON.stringify({ state: up ? 'running' : 'stopped', address: BASE }) }
+      const ran = await serve()
+      up = !('exitCode' in ran)
+      return ran
+    },
+  }
+}
+
+async function statusPane($: Dollar) {
+  await $.command.run(run(''))
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-Status' })
+  return ui
+}
+
+test('with routing on, a new session starts the stopped proxy without waiting for it', async ($, on) => {
+  let ready = () => {}
+  const { spawned, clock } = mockProxy(on, { ...stoppedMachine(() => new Promise<object>(resolve => { ready = () => resolve({}) })), store: { routing: true } })
+  await start($)
+  const ui = await statusPane($)
+  expect(await ui.find({ text: /starting/ })).toBeDefined()
+  expect(await ui.find({ key: 'start' })).toBeUndefined()
+  ready()
+  await clock.settle()
+  expect(await ui.find({ text: /● running/ })).toBeDefined()
+  expect(spawned.filter(command => command === 'local-proxy serve --background')).toHaveLength(1)
+})
+
+test('with routing off, a stopped proxy is left alone until the panel starts it', async ($, on) => {
+  const { spawned } = mockProxy(on, stoppedMachine())
+  await start($)
+  const ui = await statusPane($)
+  expect(await ui.find({ text: /● stopped/ })).toBeDefined()
+  expect(spawned).not.toContain('local-proxy serve --background')
+  await ui.press({ key: 'start' })
+  expect(await ui.find({ text: /● running/ })).toBeDefined()
+})
+
+test('the binary is found in PATH or where the installer puts it, and never run in the session directory', async ($, on) => {
+  const cwds: unknown[] = []
+  const { spawned, clock } = mockProxy(on, { baseUrl: '', routes: ROUTED, store: { routing: true }, installed: true, env: { OS: 'Windows_NT', USERPROFILE: 'C:/Users/me' },
+    run: (command, cwd) => { cwds.push(cwd); return command.startsWith('local-proxy') ? 'spawn local-proxy ENOENT' : {} } })
+  await start($)
+  await clock.settle()
+  expect(spawned.slice(0, 2)).toEqual(['local-proxy status --json', 'C:/Users/me/.local/bin/local-proxy.exe status --json'])
+  expect(new Set(cwds)).toEqual(new Set(['C:/Users/me']))
+  const ui = await statusPane($)
+  expect(await ui.find({ text: /● running/ })).toBeDefined()
+})
+
+const OLD = { ...ROUTED, 'GET /admin/route?model=probe': {} }
+for (const [state, detail, opts] of [
+  ['not installed', /not installed \(looked in PATH/, { env: { HOME: '/home/me' }, run: () => 'spawn local-proxy ENOENT' }],
+  ['incompatible', /needs 0\.32\.0 or newer.*local-proxy update/, { run: () => ({ exitCode: 2, stdout: '', stderr: "error: unexpected argument '--json' found" }) }],
+  ['incompatible', /is 0\.25\.2, too old.*needs 0\.32\.0.*local-proxy stop/, { routes: OLD }],
+  ['error', /another program answers/, { routes: {} }],
+  ['error', /invalid config/, { run: () => ({ exitCode: 1, stdout: '', stderr: 'invalid config' }) }],
+  ['error', /did not come up/, stoppedMachine(() => ({ exitCode: 1, stderr: 'proxy did not come up' }))],
+] as const) {
+  test(`the panel tells the proxy is ${state}: ${detail}`, async ($, on) => {
+    const { clock } = mockProxy(on, { routes: ROUTED, ...opts, baseUrl: '' })
+    await start($)
+    await clock.settle()
+    const ui = await statusPane($)
+    await ui.press({ key: 'routing' })
+    expect(await ui.find({ text: new RegExp(`● ${state}`) })).toBeDefined()
+    expect(await ui.find({ text: detail })).toBeDefined()
+    expect((await ui.find({ key: 'start' })) !== undefined).toBe(state === 'error')
+  })
+}
 
 test('a session launched through the proxy shows no routing switch', async ($, on) => {
   const { spawned } = mockProxy(on, { store: { routing: true } })
@@ -507,13 +591,14 @@ test('a session launched through the proxy shows no routing switch', async ($, o
 
 test('a routed session takes the proxy context window only for models the proxy serves', async ($, on) => {
   let model = 'openai/gpt-x'
-  mockProxy(on, { baseUrl: '', store: { routing: true }, model: () => model, routes: { ...ROUTED,
+  const { clock } = mockProxy(on, { baseUrl: '', store: { routing: true }, model: () => model, routes: { ...ROUTED,
     'GET /admin/model-context?model=openai%2Fgpt-x': { context_window: 128000 },
     'GET /admin/model-context?model=claude-haiku-4-5': { context_window: 64000 },
   } })
   const writes: unknown[] = []
   on('env.set', ($, e) => { writes.push(e.value); return { value: undefined } })
   await start($)
+  await clock.settle()
   expect(writes.at(-1)).toBe('128000')
   model = 'claude-haiku-4-5'
   await $.prompt.submit({ text: 'hi', origin: { kind: 'composer' } } as never)
@@ -528,6 +613,7 @@ async function send(model: string | undefined, opts: { url?: string; on?: boolea
   const $ = {
     store: { get: async () => opts.on ?? true },
     env: { get: async () => undefined },
+    state: { get: async () => ({ value: undefined, version: 0 }), set: async () => ({ isSet: true, version: 1 }) },
     process: { run: async () => ({ exitCode: 0, stdout: opts.status ?? `{"address":"${BASE}"}`, stderr: '' }) },
     http: { fetch: async () => {
       if (opts.reply === 'down') throw new Error('ECONNREFUSED')
@@ -573,7 +659,7 @@ test('everything the mod does not route goes on untouched', async () => {
 test('a request the mod cannot route is refused with the cause, never sent', async () => {
   for (const [model, opts, cause] of [
     ['openai/gpt-x', { reply: 'down' }, /nothing answers at http:\/\/127\.0\.0\.1:9999/],
-    ['openai/gpt-x', { reply: {} }, /too old/],
+    ['openai/gpt-x', { reply: { version: '0.31.0' } }, /too old/],
     ['openai/gpt-x', { reply: 'down', status: 'running' }, /too old/],
     [undefined, {}, /JSON/],
   ] as const) {

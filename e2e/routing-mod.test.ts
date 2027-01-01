@@ -3,9 +3,9 @@
 // plugin loaded beneath the mod, what would have been Anthropic. No request
 // leaves the machine. Skipped where the `claude` CLI is not installed.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 
 import { authStorePath, BINARY, findFreePort, isolatedConfigDir, startProxy, type ProxyHandle } from "./helpers";
 import { mockConfig, startMockUpstream, type MockUpstream } from "./mock-upstream";
@@ -20,6 +20,17 @@ let proxy: ProxyHandle;
 const cleanEnv = Object.fromEntries(
   Object.entries(process.env).filter(([name]) => !/^(claude|anthropic|local_proxy)|_proxy$/i.test(name)),
 );
+
+/** Best effort: Windows holds on to the files of a process for a while after it ends. */
+async function remove(dir: string) {
+  for (let tries = 0; tries < 30; tries++) {
+    try {
+      return rmSync(dir, { recursive: true, force: true });
+    } catch {
+      await Bun.sleep(200);
+    }
+  }
+}
 
 /** One `claude -p` over `prompts`, each sent once the one before is answered. */
 async function session(prompts: string[], env: Record<string, string> = {}, args: string[] = []) {
@@ -85,10 +96,19 @@ describe.skipIf(!CLAUDE)("e2e: routing from the mod", () => {
     proxy = await startProxy(config, port, isolatedEnv, path);
   });
 
-  afterAll(() => {
-    proxy?.proc.kill();
+  /** The pid serving at the configured address: ours, as the port and the config are this suite's. */
+  const servingPid = async (): Promise<number | undefined> =>
+    fetch(`${proxy.base}/admin/status`).then(async (r) => (await r.json()).pid, () => undefined);
+  const stop = async () => {
+    const pid = await servingPid();
+    if (pid) process.kill(pid);
+    while (await servingPid()) await Bun.sleep(100);
+  };
+
+  afterAll(async () => {
+    if (proxy) await stop();
     mock?.stop();
-    for (const dir of [configDir, claudeDir]) rmSync(dir, { recursive: true, force: true });
+    for (const dir of [configDir, claudeDir]) await remove(dir);
   });
 
   test("off by default; turned on, it holds for later sessions", async () => {
@@ -131,13 +151,45 @@ describe.skipIf(!CLAUDE)("e2e: routing from the mod", () => {
     expect(answers, output).toEqual(["REACHED-ANTHROPIC"]);
   }, 90_000);
 
-  // Last: it stops the proxy.
-  test("with the proxy down, the request fails once, with the cause, and never reaches Anthropic", async () => {
-    proxy.proc.kill();
-    await proxy.proc.exited;
-    const { answers, output } = await session(["hi"], {}, ["--model", "gpt-via-anthropic"]);
-    expect(answers[0], output).toContain(`nothing answers at ${proxy.base}`);
-    expect(output).not.toContain("REACHED-ANTHROPIC");
-    expect(output).not.toContain("api_retry");
+  // From here on the proxy is down until a session starts it.
+  test("two sessions opened at once share the one proxy they start, which outlives them", async () => {
+    await stop();
+    const both = await Promise.all([1, 2].map(() => session(["hi"], {}, ["--model", "gpt-via-anthropic"])));
+    for (const { answers, output, stderr } of both) expect(answers, output + stderr).toEqual(["oi"]);
+    const pid = await servingPid();
+    expect(pid).toBeNumber();
+
+    const later = await session(["hi"], {}, ["--model", "gpt-via-anthropic"]);
+    expect(later.answers, later.output).toEqual(["oi"]);
+    expect(await servingPid()).toBe(pid);
+  }, 200_000);
+
+  test("with routing off nothing is started", async () => {
+    await stop();
+    const off = mkdtempSync(join(tmpdir(), "claude-routing-off-"));
+    const { answers, output } = await session(["hi"], { CLAUDE_CONFIG_DIR: off }, ["--model", "claude-sonnet-4-5"]);
+    await remove(off);
+    expect(answers, output).toEqual(["REACHED-ANTHROPIC"]);
+    expect(await servingPid()).toBeUndefined();
   }, 90_000);
+
+  test("without the binary the request fails once, with the cause; in the installer's directory it is found", async () => {
+    await stop();
+    const home = mkdtempSync(join(tmpdir(), "claude-routing-home-"));
+    // Only this suite's binary may ever run, never one the user installed.
+    const PATH = process.env.PATH!.split(delimiter).filter((dir) => !existsSync(join(dir, basename(BINARY)))).join(delimiter);
+    const env = { PATH, HOME: home, USERPROFILE: home };
+    const absent = await session(["hi"], env, ["--model", "gpt-via-anthropic"]);
+    expect(absent.answers[0], absent.output).toContain("local-proxy is not installed");
+    expect(absent.output).not.toContain("REACHED-ANTHROPIC");
+    expect(absent.output).not.toContain("api_retry");
+
+    const bin = join(home, ".local", "bin");
+    mkdirSync(bin, { recursive: true });
+    copyFileSync(BINARY, join(bin, basename(BINARY)));
+    const found = await session(["hi"], env, ["--model", "gpt-via-anthropic"]);
+    expect(found.answers, found.output).toEqual(["oi"]);
+    await stop();
+    await remove(home);
+  }, 200_000);
 });
