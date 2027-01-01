@@ -175,6 +175,30 @@ fn open_log() -> io::Result<std::fs::File> {
         .open(path)
 }
 
+/// Keep the caller's output pipes out of the processes spawned from here on:
+/// Windows hands every inheritable handle to a child, and a caller reading our
+/// output to its end would wait for as long as the background proxy lives.
+#[cfg(windows)]
+fn release_stdio() {
+    use filedescriptor::{FileDescriptor, StdioDescriptor};
+    use std::os::windows::io::AsHandle;
+    for (stream, own) in [
+        (
+            StdioDescriptor::Stdout,
+            io::stdout().as_handle().try_clone_to_owned(),
+        ),
+        (
+            StdioDescriptor::Stderr,
+            io::stderr().as_handle().try_clone_to_owned(),
+        ),
+    ] {
+        // The clone is not inheritable; the original closes as it is dropped.
+        if let Ok(own) = own {
+            let _ = FileDescriptor::redirect_stdio(&own, stream);
+        }
+    }
+}
+
 /// Spawn this same binary detached (background) with the given args.
 ///
 /// Stdout goes nowhere (the child's tracing writes the log file itself);
@@ -204,13 +228,71 @@ pub fn spawn_background(args: &[String]) -> io::Result<std::process::Child> {
     }
     #[cfg(not(windows))]
     {
+        use std::os::unix::process::CommandExt;
         let mut cmd = Command::new(exe);
+        // Its own process group: closing the terminal hangs up the foreground one.
+        cmd.process_group(0);
         cmd.args(args)
             .stdout(Stdio::null())
             .stderr(Stdio::from(err))
             .stdin(Stdio::null());
         cmd.spawn()
     }
+}
+
+/// Start the shared proxy with the given args and return once it answers at
+/// host:port, or do nothing if one already does.
+///
+/// A lock file makes simultaneous starts wait for the first, so they converge
+/// on one proxy instead of racing for the port, the CA and the account store.
+#[allow(clippy::result_large_err)]
+fn start_shared_proxy(host: &str, port: u16, args: &[String]) -> Result<String, CliError> {
+    std::fs::create_dir_all(paths::config_dir())?;
+    let lock = std::fs::File::create(paths::config_dir().join("start.lock"))?;
+    lock.lock()?;
+    if is_serving(host, port) {
+        return Ok(format!("already running at http://{host}:{port}"));
+    }
+    #[cfg(windows)]
+    release_stdio();
+    let mut child = spawn_background(args)?;
+    wait_until_serving(&mut child, host, port)?;
+    Ok(format!(
+        "started in background (pid {}), log: {}",
+        child.id(),
+        log_file().display()
+    ))
+}
+
+/// How long a proxy may take to come up: discovering models may use the network.
+const START_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Wait until the spawned proxy accepts connections at host:port; if it exits
+/// first or takes too long it is killed and the log is pointed at.
+#[allow(clippy::result_large_err)]
+fn wait_until_serving(
+    child: &mut std::process::Child,
+    host: &str,
+    port: u16,
+) -> Result<(), CliError> {
+    let deadline = std::time::Instant::now() + START_TIMEOUT;
+    while std::time::Instant::now() < deadline {
+        if is_serving(host, port) {
+            return Ok(());
+        }
+        if child.try_wait()?.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(CliError::Tool {
+        message: format!(
+            "proxy did not come up on http://{host}:{port}; check the log at {}",
+            log_file().display()
+        ),
+    })
 }
 
 /// Reserve an OS-assigned (ephemeral) available port for `host`.
@@ -313,6 +395,10 @@ pub async fn serve(
     enforce_active_model: bool,
 ) -> miette::Result<()> {
     if background {
+        let config = load_config(&ports, &config_path)?;
+        let host = host_flag.as_deref().unwrap_or(&config.server.host);
+        let dial = dial_host(host).to_string();
+        let port = port_flag.unwrap_or_else(|| configured_port(&config));
         let mut args = vec![
             "serve".to_string(),
             "--config".to_string(),
@@ -336,12 +422,7 @@ pub async fn serve(
             args.push("--model".to_string());
             args.push(m);
         }
-        let child = spawn_background(&args).map_err(CliError::from)?;
-        println!(
-            "started in background (pid {}), log: {}",
-            child.id(),
-            log_file().display()
-        );
+        println!("{}", start_shared_proxy(&dial, port, &args)?);
         return Ok(());
     }
 
@@ -587,24 +668,7 @@ fn start_ephemeral_proxy(
     let mut child = spawn_launch_proxy(&args).map_err(CliError::from)?;
     println!("proxy started in background (pid {})", child.id());
 
-    let mut up = false;
-    for _ in 0..50 {
-        if is_serving(host, port) {
-            up = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    if !up {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(CliError::Tool {
-            message: format!(
-                "proxy did not come up on http://{host}:{port}; check the log at {}",
-                log_file().display()
-            ),
-        });
-    }
+    wait_until_serving(&mut child, host, port)?;
     Ok(child)
 }
 
@@ -840,16 +904,21 @@ pub fn setup_claude(uninstall: bool) -> miette::Result<()> {
 // status / stop / logs / models
 // ---------------------------------------------------------------------------
 
+/// The address a local client dials for a proxy bound to `host`: a wildcard
+/// bind is not one.
+fn dial_host(host: &str) -> &str {
+    match host {
+        "0.0.0.0" => "127.0.0.1",
+        "::" | "[::]" => "[::1]",
+        host => host,
+    }
+}
+
 /// The `status --json` report: where a local client reaches the proxy, whether
 /// something answers there, and this binary's version.
 fn status_json(config: &Config) -> serde_json::Value {
     let port = configured_port(config);
-    // A wildcard bind is not an address a client can dial.
-    let host = match config.server.host.as_str() {
-        "0.0.0.0" => "127.0.0.1",
-        "::" | "[::]" => "[::1]",
-        host => host,
-    };
+    let host = dial_host(&config.server.host);
     let state = if is_serving(host, port) {
         "running"
     } else {
