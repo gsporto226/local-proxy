@@ -127,6 +127,8 @@ declare module 'claude-code' {
       proxyState: ProxyState
       /** whether the mod sends the session's model requests to the proxy */
       routing: boolean
+      /** Claude Code got an answer from a model without the mod seeing any request of it */
+      unheard: boolean
       menu: ProxyMenu
     }
   }

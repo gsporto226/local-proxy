@@ -30,9 +30,15 @@ cargo test --all-features
 # na pasta e2e/
 cargo build --manifest-path ../Cargo.toml
 bun install
-bun test mock.test.ts forward.test.ts cache.test.ts
+bun test mock.test.ts forward.test.ts cache.test.ts install.test.ts background.test.ts
 ```
 O e2e usa o binário debug; o `cargo build` acima garante que ele existe.
+
+Ao mexer no mod, rode também (precisa do `claude` no PATH; não sai da máquina):
+```powershell
+claude plugin test claude-mod    # na raiz
+bun test routing-mod.test.ts menu-mod.test.ts claude-mod.test.ts context-mod.test.ts selection-mod.test.ts    # em e2e/
+```
 
 ### 5. cargo-audit
 `cargo-audit` (job `cargo-audit`) exige rede e instalação do
@@ -56,7 +62,10 @@ Do 2º turno em diante, as linhas `request usage` devem ter `cache_read=Some(N)`
 com N > 0 e nenhum `StablePrefixChanged` nem `thread_fingerprint_mismatch`.
 Atalho automatizado (API real, gasta cota): `cd e2e; bun run test:cache`.
 Ele cobre um modelo Claude e um ChatGPT (via id do Code Mode); troque a lista
-com `LOCAL_PROXY_LIVE_MODELS` (separada por vírgula).
+com `LOCAL_PROXY_LIVE_MODELS` (separada por vírgula). Cada modelo roda pelos
+dois caminhos, `forward` (`launch`) e `mod` (um `claude` comum com o roteamento
+ligado, num config temporário); `LOCAL_PROXY_LIVE_VIA=mod` roda só um. O
+`routing-mod.test.ts` roda o caminho `mod` desse mesmo arquivo contra o mock.
 Se falhar, não lance a versão. O `e2e/cache.test.ts` (no CI) cobre a forma
 conhecida da requisição; a sessão real cobre o que mudou no cliente.
 

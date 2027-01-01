@@ -3,10 +3,12 @@
 Served by the running proxy under `/admin`. **Loopback only**: requests whose
 peer address is not loopback get `403`. No API key. JSON in/out.
 
-Port: `LOCAL_PROXY_PORT` env (set by `launch`, honoured by `serve`), default
-`8787`. The Claude Code mod finds the proxy through Claude's own
-`ANTHROPIC_BASE_URL` (loopback only) and stays inert unless `/admin/status`
-answers there.
+Port: `LOCAL_PROXY_PORT` env (set by `launch`, honoured by `serve` and
+`status`), default `8787`. In a session already pointed at the proxy, the
+Claude Code mod finds it through Claude's own `ANTHROPIC_BASE_URL` or
+`HTTPS_PROXY` (loopback only), if `/admin/status` answers there. In any other
+session it asks `local-proxy status --json`, which prints
+`{ state, address, version }`.
 
 Stats responses add a `cache` object to `summary`, each provider row, and each
 account row. They also include `scope`, either `{ kind: "all" }` or
@@ -46,6 +48,7 @@ session. Omitting `session_id` keeps the existing all-sessions behavior.
 | `GET /admin/providers` | `[{ name, format, accounts: [<account as above>] }]` (catalog + config, same data as `local-proxy providers`) |
 | `GET /admin/models` | `[string]` |
 | `GET /admin/model-context?model=<id>` | `{ provider, model, context_window }` from the running router; the window is a token count or `null` when unknown. Accepts gateway IDs and route aliases. |
+| `GET /admin/route?model=<id>` | `{ proxy }`: `true` if a request for this model belongs to the proxy, `false` if it should go on to Anthropic (a Claude model and no Claude account here). Ids may carry the gateway or Code Mode prefix. |
 | `GET /admin/stats?since=day\|week\|month\|all[&session_id=...]` | same JSON as `local-proxy stats --json`; optional session filter; `null` before any stats exist |
 | `GET /admin/stats?since=session&session_id=...` | Stats for the full Claude Code session; `session_id` is required |
 | `GET /admin/rate-limits` | `{ h5, week }` (percent, nullable) |
@@ -76,6 +79,15 @@ the last good snapshot and the latest refresh error.
 `connect` is intentionally absent: credentials only via the CLI.
 
 Errors: `{ error: string }` with 4xx/5xx.
+
+## The mod's entry
+
+`POST /mod/v1/messages` and `POST /mod/v1/messages/count_tokens` are the
+endpoints under `/v1`, for the Claude Code mod, which holds no proxy key. They
+live outside `/admin` but are also loopback only. They need the header
+`x-local-proxy-mod` (any value) and a loopback `Host`, or answer `403`; no web
+page can send both. The proxy drops the caller's `authorization` and
+`x-api-key` and uses its own key, which it never returns.
 
 ## Events
 

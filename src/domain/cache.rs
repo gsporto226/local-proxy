@@ -112,8 +112,12 @@ impl CacheObservation {
         let instructions: Vec<&Value> = ["messages", "input"]
             .iter()
             .filter_map(|key| body.get(*key).and_then(Value::as_array))
-            .flatten()
-            .filter(|m| matches!(m["role"].as_str(), Some("system" | "developer")))
+            // Only ahead of the conversation: one inside it is not static.
+            .flat_map(|items| {
+                items
+                    .iter()
+                    .take_while(|m| matches!(m["role"].as_str(), Some("system" | "developer")))
+            })
             .collect();
         let prefix = json!({"system": body.get("system"), "instructions": body.get("instructions"), "tools": body.get("tools"), "developer_messages": instructions});
         Self {
@@ -260,6 +264,30 @@ mod tests {
                 CacheDiagnostic::StablePrefixChanged,
                 CacheDiagnostic::CacheKeyChanged
             ]
+        );
+    }
+
+    #[test]
+    fn observations_ignore_system_messages_inside_the_conversation() {
+        // Claude Code sends its environment as a system message after the first
+        // prompt and moves the cache marker off it on the next turn.
+        let first = json!({"system": "stable", "messages": [
+            {"role": "user", "content": "first"},
+            {"role": "system", "content": [{"type": "text", "text": "env", "cache_control": {"type": "ephemeral"}}]},
+        ]});
+        let next = json!({"system": "stable", "messages": [
+            {"role": "user", "content": "first"},
+            {"role": "system", "content": "env"},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "second"},
+        ]});
+        let observe = |body| CacheObservation::new("claude", "opus", "work", body);
+        assert_eq!(observe(&next).changes_from(&observe(&first)), vec![]);
+
+        let leading = |text| json!({"messages": [{"role": "developer", "content": text}]});
+        assert_eq!(
+            observe(&leading("b")).changes_from(&observe(&leading("a"))),
+            vec![CacheDiagnostic::StablePrefixChanged]
         );
     }
 
