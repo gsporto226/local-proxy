@@ -1,6 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
-import { cacheTokenText, formatResetTime, fuzzyMatch, menuSettings, meter, plain, providerOrder, REQUIRED_PROXY, route, tailFit } from './register'
+import { cacheTokenText, formatResetTime, fuzzyMatch, meter, plain, providerOrder, REQUIRED_PROXY, route, tailFit } from './register'
+import { menuSettings } from './menu-settings'
 
 const BASE = 'http://127.0.0.1:9999'
 const ROUTES: Record<string, unknown> = {
