@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
-import { cacheTokenText, formatResetTime, fuzzyMatch, menuSettings, meter, plain, providerOrder, route, tailFit } from './register'
+import { cacheTokenText, formatResetTime, fuzzyMatch, menuSettings, meter, plain, providerOrder, REQUIRED_PROXY, route, tailFit } from './register'
 
 const BASE = 'http://127.0.0.1:9999'
 const ROUTES: Record<string, unknown> = {
@@ -56,17 +56,18 @@ const ROUTES: Record<string, unknown> = {
  * Mocks the proxy's HTTP API, the clock, env, session and the SSE child; records
  * each call and each registered command. `baseUrl` is Claude's ANTHROPIC_BASE_URL.
  */
-function mockProxy(on: On, opts: { sse?: string[]; baseUrl?: string; routes?: Record<string, unknown>; env?: Record<string, string>; model?: () => string; contextDown?: () => boolean; store?: Record<string, unknown>; stdout?: string; run?: (command: string, cwd?: string) => { exitCode?: number; stdout?: string; stderr?: string } | string | Promise<object>; down?: () => boolean; installed?: boolean; hasDisk?: boolean } = {}) {
+function mockProxy(on: On, opts: { sse?: string[]; baseUrl?: string; routes?: Record<string, unknown>; env?: Record<string, string>; model?: () => string; contextDown?: () => boolean; store?: Record<string, unknown>; stdout?: string; run?: (command: string, cwd?: string, env?: Record<string, string>) => { exitCode?: number; stdout?: string; stderr?: string } | string | Promise<object | string>; down?: () => boolean; installed?: boolean | (() => boolean); machine?: { sysname: string; machine: string }; hasDisk?: boolean } = {}) {
   const spawned: string[] = []
   mock.store(on, opts.store)
   on('process.run', async ($, e: any) => {
     spawned.push(e.argv.join(' '))
-    const ran = await opts.run?.(e.argv.join(' '), e.init?.cwd)
+    const ran = await opts.run?.(e.argv.join(' '), e.init?.cwd, e.init?.env)
     if (typeof ran === 'string') return { deny: ran }
     return { value: { exitCode: 0, stdout: opts.stdout ?? JSON.stringify({ state: 'running', address: BASE, version: '0.32.0' }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false, ...ran } }
   })
   // `mockFiles` answers fs events itself; an event is hooked once per test.
-  if (!opts.hasDisk) on('fs.exists', () => ({ value: opts.installed ?? false }))
+  if (!opts.hasDisk) on('fs.exists', () => ({ value: typeof opts.installed === 'function' ? opts.installed() : opts.installed ?? false }))
+  on('session.machine', () => ({ value: { release: '1', packageManagers: [], runtimes: [], ...(opts.machine ?? { sysname: 'Linux', machine: 'x86_64' }) } }))
   const calls: string[] = []
   const commands: string[] = []
   const nativeCommands: string[] = []
@@ -557,6 +558,131 @@ test('the binary is found in PATH or where the installer puts it, and never run 
   expect(new Set(cwds)).toEqual(new Set(['C:/Users/me']))
   const ui = await statusPane($)
   expect(await ui.find({ text: /● running/ })).toBeDefined()
+})
+
+const INSTALLER = /^(bash|powershell) /
+/** A machine without the binary, until the installer ran; `installer` answers for that run. */
+function bareMachine(installer: () => object | Promise<object> = () => ({}), status: object = {}) {
+  let isInstalled = false
+  let isUp = false
+  const envs: (Record<string, string> | undefined)[] = []
+  return {
+    envs,
+    baseUrl: '',
+    routes: ROUTED,
+    env: { HOME: '/home/me' } as Record<string, string>,
+    installed: () => isInstalled,
+    down: () => !isUp,
+    run: async (command: string, _cwd?: string, env?: Record<string, string>) => {
+      if (INSTALLER.test(command)) {
+        envs.push(env)
+        const ran = await installer()
+        isInstalled = !('exitCode' in ran)
+        return ran
+      }
+      if (command.startsWith('local-proxy')) return 'spawn local-proxy ENOENT'
+      if (command.endsWith('serve --background')) isUp = true
+      return { stdout: JSON.stringify({ state: isUp ? 'running' : 'stopped', address: BASE }), ...status }
+    },
+  }
+}
+
+for (const [os, env, machine, argv, target] of [
+  ['Linux', { HOME: '/home/me' }, { sysname: 'Linux', machine: 'x86_64' }, /^bash .*[\\/]scripts\/install\.sh v/, '/home/me/.local/bin/local-proxy'],
+  ['Windows', { OS: 'Windows_NT', USERPROFILE: 'C:\\Users\\me' }, { sysname: 'Windows_NT', machine: 'x86_64' }, /^powershell /, 'C:\\Users\\me\\.local\\bin\\local-proxy.exe'],
+] as const) {
+  test(`${os}: the panel installs the pinned release once confirmed, then starts the proxy`, async ($, on) => {
+    const bare = bareMachine()
+    const focused: unknown[] = []
+    on('ui.focus', { plugin: '*' }, ($, e) => { focused.push(e); return { value: {} } as never })
+    const { spawned } = mockProxy(on, { ...bare, env, machine, store: { routing: true } })
+    await start($)
+    const ui = await statusPane($)
+    await ui.press({ key: 'install' })
+    expect(await ui.find({ text: new RegExp(`v${REQUIRED_PROXY.replaceAll('.', '\\.')}\\?`) })).toBeDefined()
+    const detail = await ui.find({ text: /SHA256/ })
+    expect(JSON.stringify(detail)).toContain(`https://github.com/gsporto226/local-proxy/releases/tag/v${REQUIRED_PROXY}`)
+    expect(JSON.stringify(detail)).toContain(JSON.stringify(target).slice(1, -1))
+    // `autoFocus` alone leaves an open pane's ring where it was: on Confirm.
+    expect(focused).toMatchObject([{ requestId: 'proxy', element: 'confirm-no' }])
+    await ui.press({ key: 'confirm-no' })
+    expect(spawned.filter(c => INSTALLER.test(c))).toEqual([])
+    await ui.press({ key: 'install' })
+    await ui.press({ key: 'confirm-yes' })
+    const runs = spawned.filter(c => INSTALLER.test(c))
+    expect(runs).toHaveLength(1)
+    expect(runs[0]).toMatch(argv)
+    expect(bare.envs[0]).toMatchObject({ LOCAL_PROXY_INSTALL_TAG: `v${REQUIRED_PROXY}`, LOCAL_PROXY_REPO: 'gsporto226/local-proxy', LOCAL_PROXY_SKIP_VERIFY: '' })
+    expect(await ui.find({ text: /● running/ })).toBeDefined()
+    expect(await ui.find({ key: 'install' })).toBeUndefined()
+  })
+}
+
+test('while installing, the panel says so and nothing starts a second install', async ($, on) => {
+  let finish = () => {}
+  const { spawned, clock } = mockProxy(on, bareMachine(() => new Promise<object>(resolve => { finish = () => resolve({}) })))
+  await start($)
+  const ui = await statusPane($)
+  await ui.press({ key: 'install' })
+  const presses = [ui.press({ key: 'confirm-yes' }), ui.press({ key: 'confirm-yes' }).catch(() => {})]
+  for (let i = 0; i < 50 && !spawned.some(c => INSTALLER.test(c)); i++) await clock.settle()
+  // Reopening the panel or turning routing on does not bring the button back.
+  await $.command.run(run(''))
+  await $.command.run(run('routing on'))
+  expect(await ui.find({ text: /● installing/ })).toBeDefined()
+  expect(await ui.find({ key: 'install' })).toBeUndefined()
+  finish()
+  await Promise.all(presses)
+  await clock.settle()
+  expect(spawned.filter(c => INSTALLER.test(c))).toHaveLength(1)
+  expect(await ui.find({ text: /● running/ })).toBeDefined()
+})
+
+test('a failed install shows the cause and can be tried again', async ($, on) => {
+  const { spawned } = mockProxy(on, bareMachine(() => ({ exitCode: 1, stderr: 'SHA256 nao confere\n' })))
+  await start($)
+  const ui = await statusPane($)
+  await ui.press({ key: 'install' })
+  await ui.press({ key: 'confirm-yes' })
+  expect(await ui.find({ text: /install failed: SHA256 nao confere/ })).toBeDefined()
+  expect(await ui.find({ key: 'install' })).toBeDefined()
+  expect(spawned.some(c => c.includes('serve'))).toBe(false)
+})
+
+for (const [why, status] of [
+  ['a missing library', { exitCode: 127, stdout: '', stderr: 'local-proxy: error while loading shared libraries: libdbus-1.so.3: cannot open shared object file' }],
+  ['a missing loader', 'spawn /home/me/.local/bin/local-proxy ENOENT'],
+] as const) {
+  test(`installed but not starting for ${why}: the panel says so`, async ($, on) => {
+    const bare = bareMachine()
+    mockProxy(on, { ...bare, run: async (command, cwd, env) => command.startsWith('/home') ? status : bare.run(command, cwd, env) })
+    await start($)
+    const ui = await statusPane($)
+    await ui.press({ key: 'install' })
+    await ui.press({ key: 'confirm-yes' })
+    expect(await ui.find({ text: /● error/ })).toBeDefined()
+    expect(await ui.find({ text: /was installed but does not start: .*(libdbus-1\.so\.3|ENOENT)/ })).toBeDefined()
+    expect(await ui.find({ key: 'install' })).toBeUndefined()
+  })
+}
+
+for (const [sysname, machine] of [['Darwin', 'arm64'], ['Darwin', 'x86_64'], ['Linux', 'aarch64']] as const) {
+  test(`${sysname}/${machine} has no published binary: the panel tells how to install by hand`, async ($, on) => {
+    mockProxy(on, { ...bareMachine(), machine: { sysname, machine } })
+    await start($)
+    const ui = await statusPane($)
+    expect(await ui.find({ key: 'install' })).toBeUndefined()
+    expect(await ui.find({ text: /cargo install local-proxy/ })).toBeDefined()
+  })
+}
+
+test('a headless session offers no install', async ($, on) => {
+  const { spawned } = mockProxy(on, { ...bareMachine(), store: { routing: true } })
+  await $.session.start({ cwd: '.', surface: 'terminal', isInteractive: false })
+  const ui = await statusPane($)
+  expect(await ui.find({ text: /● not installed/ })).toBeDefined()
+  expect(await ui.find({ key: 'install' })).toBeUndefined()
+  expect(spawned.some(c => INSTALLER.test(c))).toBe(false)
 })
 
 const OLD = { ...ROUTED, 'GET /admin/route?model=probe': {} }

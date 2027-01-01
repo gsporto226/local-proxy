@@ -108,7 +108,7 @@ pub fn request_diff(direct: &Value, proxied: &Value) -> Vec<String> {
 #[allow(clippy::cast_precision_loss)]
 pub fn cache_read_percent(usage: &TokenUsage) -> Option<f64> {
     let cached = usage.cache_read?;
-    (usage.input > 0).then(|| cached as f64 / usage.input as f64 * 100.0)
+    (usage.input > 0).then_some(cached as f64 / usage.input as f64 * 100.0)
 }
 
 /// A safe structural overview of a request body.
@@ -523,7 +523,7 @@ impl CacheArmSummary {
             cache_read_tokens,
             cache_write_tokens,
             cache_read_percent: (input_tokens > 0)
-                .then(|| cache_read_tokens as f64 / input_tokens as f64 * 100.0),
+                .then_some(cache_read_tokens as f64 / input_tokens as f64 * 100.0),
             verdict,
         }
     }

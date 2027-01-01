@@ -1,6 +1,6 @@
 export type ProxyStatus = { version: string; port: number; pid: number; model: string | null; effort: string | null }
 /** What the panel says about the proxy; `incompatible`: too old for this mod. */
-export type ProxyState = 'absent' | 'stopped' | 'starting' | 'running' | 'incompatible' | 'error'
+export type ProxyState = 'absent' | 'installing' | 'stopped' | 'starting' | 'running' | 'incompatible' | 'error'
 export type SessionEffort = { model: string; value: string; source: 'selection' | 'request'; upstream: string | null } | null
 export type ProxyAccount = { provider: string; alias: string; is_default: boolean }
 export type ProxyRateLimits = { h5: number | null; week: number | null }
@@ -93,6 +93,8 @@ export type ProxyPending =
   | { label: string; method: string; path: string; body?: unknown }
   /** adding the proxy's models to `/model`, which writes the person's settings */
   | { label: string; detail: string; menu: true }
+  /** installing the proxy's binary */
+  | { label: string; detail: string; install: true }
 /** The mod's rows in the `/model` menu; `isStale` once the proxy's catalog differs from them. */
 export type ProxyMenu = { rows: number; isStale: boolean }
 

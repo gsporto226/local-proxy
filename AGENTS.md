@@ -60,6 +60,21 @@ com `LOCAL_PROXY_LIVE_MODELS` (separada por vírgula).
 Se falhar, não lance a versão. O `e2e/cache.test.ts` (no CI) cobre a forma
 conhecida da requisição; a sessão real cobre o que mudou no cliente.
 
+### 7. Versão do proxy fixada no mod
+`REQUIRED_PROXY`, em `claude-mod/hooks/register.tsx`, é a versão mínima que o
+mod aceita e também a tag que o botão "Install proxy" baixa (`v` + versão).
+
+- Aumente-a quando o mod passar a depender de algo que só existe num proxy mais
+  novo, ou quando o release fixado tiver um defeito que quem instala não deve
+  receber. Um release comum do proxy não exige mudá-la.
+- Ela só pode apontar para um release publicado com os binários. Se o mod
+  depende do release que está saindo, publique a tag do proxy primeiro e só
+  depois aumente `version` em `claude-mod/.claude-plugin/plugin.json`: é esse
+  bump que entrega o mod a quem já o tem. Confira com
+  `gh release view v<REQUIRED_PROXY>`.
+- Ao mudar `install.sh` ou `install.ps1`, copie-os para `claude-mod/scripts/`;
+  `e2e/install.test.ts` (no CI) falha se divergirem.
+
 ### Regras
 - Todos os 4 primeiros itens acima devem passar **antes** de `git commit` /
   `git push`. Se qualquer um falhar, corrija e re-verifique os quatro.
