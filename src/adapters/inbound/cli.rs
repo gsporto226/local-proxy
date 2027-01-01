@@ -305,7 +305,7 @@ fn wait_until_serving(
 ///
 /// Returns an error if the host cannot be bound to an ephemeral port.
 pub fn pick_ephemeral_port(host: &str) -> io::Result<u16> {
-    let listener = TcpListener::bind(format!("{host}:0"))?;
+    let listener = TcpListener::bind(format!("{}:0", url_host(host)))?;
     let port = listener.local_addr()?.port();
     Ok(port)
 }
@@ -397,7 +397,7 @@ pub async fn serve(
     if background {
         let config = load_config(&ports, &config_path)?;
         let host = host_flag.as_deref().unwrap_or(&config.server.host);
-        let dial = dial_host(host).to_string();
+        let dial = dial_host(host);
         let port = port_flag.unwrap_or_else(|| configured_port(&config));
         let mut args = vec![
             "serve".to_string(),
@@ -459,7 +459,7 @@ pub async fn serve(
 
     let host = host_flag.unwrap_or_else(|| state.config.server.host.clone());
     let port = port_flag.unwrap_or_else(|| configured_port(&state.config));
-    let addr = format!("{host}:{port}");
+    let addr = format!("{}:{port}", url_host(&host));
 
     let app_state = AppState::new(state, ports);
     app_state.set_port(port);
@@ -533,7 +533,7 @@ pub fn launch_environment(
     port: u16,
     model: Option<&str>,
 ) -> Vec<(String, String)> {
-    let base = format!("http://{}:{}", config.server.host, port);
+    let base = format!("http://{}:{port}", dial_host(&config.server.host));
     let auth = config
         .server
         .api_keys
@@ -575,7 +575,7 @@ fn masks_model(model: Option<&str>) -> bool {
 /// `HTTPS_PROXY` that terminates `api.anthropic.com` with its local CA, so
 /// `ANTHROPIC_BASE_URL` stays unset and Code Mode stays available.
 fn forward_launch_env(config: &Config, port: u16, model: Option<&str>) -> Vec<(String, String)> {
-    let proxy = format!("http://{}:{}", config.server.host, port);
+    let proxy = format!("http://{}:{port}", dial_host(&config.server.host));
     let mut env = vec![
         ("LOCAL_PROXY_PORT".to_string(), port.to_string()),
         ("HTTPS_PROXY".to_string(), proxy),
@@ -617,7 +617,7 @@ fn tool_launch_env(
     model: Option<&str>,
     tool: &str,
 ) -> (Vec<(String, String)>, Option<String>) {
-    let base = format!("http://{}:{}", config.server.host, port);
+    let base = format!("http://{}:{port}", dial_host(&config.server.host));
     let mut env = launch_environment(config, port, model);
     // Cursor has no `--model` flag of its own; pinning the proxy's active model
     // happens through `local-proxy model <provider>/<model>` instead.
@@ -702,7 +702,7 @@ fn model_picker(models: &serde_json::Value, code_mode: bool) -> Option<serde_jso
 /// leaves Claude Code's built-in `/model` lineup in place.
 fn fetch_model_picker(host: &str, port: u16, code_mode: bool) -> Option<serde_json::Value> {
     use std::io::{Read, Write};
-    let mut stream = TcpStream::connect((host, port)).ok()?;
+    let mut stream = TcpStream::connect(format!("{host}:{port}")).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
     write!(
         stream,
@@ -736,13 +736,13 @@ pub fn launch(
     let config = load_config(ports, &config_path)?;
     // Forward mode (the default) only applies to Claude Code.
     let forward = forward && tool_command_name(tool) == "claude";
-    let host = config.server.host.clone();
+    let host = dial_host(&config.server.host);
     let tool_cmd = tool_command_name(tool);
 
     // Always spin up a dedicated proxy instance on a random available port so
     // its lifetime can be tied to the launched tool, leaving any pre-existing
     // background proxy (and the shared pid file) untouched.
-    let port = pick_ephemeral_port(&host).map_err(CliError::from)?;
+    let port = pick_ephemeral_port(&config.server.host).map_err(CliError::from)?;
 
     let proxy = if dry_run {
         None
@@ -904,30 +904,41 @@ pub fn setup_claude(uninstall: bool) -> miette::Result<()> {
 // status / stop / logs / models
 // ---------------------------------------------------------------------------
 
+/// `host` as a URL or `host:port` takes it: an IPv6 address in brackets.
+fn url_host(host: &str) -> String {
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    }
+}
+
 /// The address a local client dials for a proxy bound to `host`: a wildcard
 /// bind is not one.
-fn dial_host(host: &str) -> &str {
+fn dial_host(host: &str) -> String {
     match host {
-        "0.0.0.0" => "127.0.0.1",
-        "::" | "[::]" => "[::1]",
-        host => host,
+        "0.0.0.0" => "127.0.0.1".to_string(),
+        "::" | "[::]" => "[::1]".to_string(),
+        host => url_host(host),
     }
+}
+
+/// Where a local client reaches the configured proxy, and whether something
+/// answers there.
+fn configured_address(config: &Config) -> (String, bool) {
+    let host = dial_host(&config.server.host);
+    let port = configured_port(config);
+    (format!("http://{host}:{port}"), is_serving(&host, port))
 }
 
 /// The `status --json` report: where a local client reaches the proxy, whether
 /// something answers there, and this binary's version.
 fn status_json(config: &Config) -> serde_json::Value {
-    let port = configured_port(config);
-    let host = dial_host(&config.server.host);
-    let state = if is_serving(host, port) {
-        "running"
-    } else {
-        "stopped"
-    };
+    let (address, running) = configured_address(config);
     serde_json::json!({
-        "state": state,
-        "address": format!("http://{host}:{port}"),
-        "version": env!("CARGO_PKG_VERSION"),
+        "state": if running { "running" } else { "stopped" },
+        "address": address,
+        "version": crate::VERSION,
     })
 }
 
@@ -943,12 +954,9 @@ pub fn status(ports: &Ports, config_path: PathBuf, json: bool) -> miette::Result
         println!("{}", status_json(&config));
         return Ok(());
     }
-    let running = is_serving(&config.server.host, config.server.port);
+    let (address, running) = configured_address(&config);
     match read_pid() {
-        Some(pid) if running => println!(
-            "running (pid {pid}) at http://{}:{}",
-            config.server.host, config.server.port
-        ),
+        Some(pid) if running => println!("running (pid {pid}) at {address}"),
         Some(pid) => println!("pid file says {pid}, but not reachable"),
         None if running => println!("reachable but no pid file"),
         None => println!("not running"),
@@ -970,7 +978,7 @@ pub fn stop(ports: &Ports, config_path: PathBuf) -> miette::Result<()> {
         println!("stopped (pid {pid})");
     } else {
         let config = load_config(ports, &config_path)?;
-        if is_serving(&config.server.host, config.server.port) {
+        if configured_address(&config).1 {
             println!("proxy is reachable but no pid file was found; not stopped");
         } else {
             println!("not running");
@@ -2252,10 +2260,32 @@ mod tests {
         let report = status_json(&config);
         assert_eq!(report["state"], "running");
         assert_eq!(report["address"], format!("http://127.0.0.1:{port}"));
-        assert_eq!(report["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(report["version"], crate::VERSION);
 
         drop(listener);
         assert_eq!(status_json(&config)["state"], "stopped");
+    }
+
+    #[test]
+    fn ipv6_hosts_are_bracketed_wherever_an_address_is_built() {
+        for (host, bind, dial) in [
+            ("::1", "[::1]", "[::1]"),
+            ("[::1]", "[::1]", "[::1]"),
+            ("::", "[::]", "[::1]"),
+            ("0.0.0.0", "0.0.0.0", "127.0.0.1"),
+            ("localhost", "localhost", "localhost"),
+        ] {
+            assert_eq!(
+                (url_host(host), dial_host(host)),
+                (bind.into(), dial.into())
+            );
+        }
+        let mut config = Config::default();
+        config.server.host = "::1".to_string();
+        assert!(launch_environment(&config, 1, None)
+            .contains(&("ANTHROPIC_BASE_URL".into(), "http://[::1]:1".into())));
+        assert!(forward_launch_env(&config, 1, None)
+            .contains(&("HTTPS_PROXY".into(), "http://[::1]:1".into())));
     }
 
     #[test]
