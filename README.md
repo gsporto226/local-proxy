@@ -31,11 +31,11 @@ Most AI tools hardcode their vendor's API shape. The reference design here is [o
 - Rust stable to build from source. SQLCipher builds a vendored OpenSSL, so a working `perl` is required at build time (Strawberry Perl on Windows). On Linux the Secret Service bindings also need `libdbus-1-dev` and `pkg-config`.
 - A running, unlocked OS credential vault at runtime: Windows Credential Manager, or the Linux Secret Service (GNOME Keyring, KWallet).
 - Bun only for the e2e suite.
-- Release binaries are published for x86_64 only (linux, darwin, windows).
+- Release binaries are published for x86_64 Linux and Windows only.
 
 ## Install
 
-Three ways to get `local-proxy`.
+Three ways to get `local-proxy`. The [Claude Code mod](#claude-code-mod) can also install the prebuilt binary from its panel.
 
 ### Prebuilt binary
 
@@ -90,9 +90,9 @@ Claude Code sends `/v1/messages`; the proxy routes to a connected provider and t
 
 | Command | Purpose |
 | --- | --- |
-| `serve` | Run the proxy server, foreground by default. `--host`, `--port`, `--background`, `--check-update`. |
+| `serve` | Run the proxy server, foreground by default. `--host`, `--port`, `--background`, `--check-update`. `--background` returns once the proxy answers (up to 30 seconds), reuses one already running, and exits non-zero with the log path if it does not start. |
 | `launch <claude\|design\|cursor>` | Start a dedicated instance on a random free port, run the tool against it, kill the proxy when the tool exits. `--model`, `--yes`, `--dry-run`, `-- args...`. |
-| `status` | Show whether the background proxy is running. |
+| `status [--json]` | Show whether the background proxy is running. `--json` prints `{ state, address, version }`: `state` is `running` or `stopped`, `version` is this binary's. |
 | `stop` | Stop the background proxy. |
 | `models` | List models from connected providers, as `provider/model`. |
 | `model [<m>]` | Show or set the active model. `model clear` unsets it. |
@@ -355,6 +355,12 @@ Any edit to `config.yaml`, by CLI or by hand, applies in runtime through a file 
 
 ## Using with Claude Code
 
+Three ways, from least to most setup per session:
+
+- a plain `claude` with the [mod](#claude-code-mod) and its routing on;
+- [`local-proxy launch claude`](#launch-one-dedicated-instance), with an instance of its own;
+- your own environment variables:
+
 ```bash
 export ANTHROPIC_BASE_URL=http://127.0.0.1:8787
 export ANTHROPIC_AUTH_TOKEN=sk-proxy
@@ -394,6 +400,8 @@ local-proxy launch claude --model kimi-k2.6 --yes
 ### Claude Code mod
 
 The `claude-mod/` folder is a Claude Code plugin (mod), and this repository is its marketplace. It adds:
+
+- Routing: a plain `claude` uses the proxy's models, with no `launch` and no environment variables. See [Route a plain `claude`](#route-a-plain-claude).
 
 - `/proxy <args>`: runs the `local-proxy` CLI inside the session (for example `/proxy model kimi-k2.6`).
 - `/proxy` with no arguments: opens a panel with status, per-account upstream quotas, accounts, models, stats and logs, fed by the `/admin` API.
@@ -435,6 +443,33 @@ claude plugin install local-proxy@local-proxy
 ```
 
 Removing a marketplace uninstalls its plugins and deletes their saved options and data. Save any plugin configuration or data you need before migrating.
+
+#### Route a plain `claude`
+
+Needs Claude Code 2.1.321 or newer and local-proxy 0.32.0 or newer.
+
+1. Open `claude`, run `/proxy`, and go to the Status tab.
+2. If it says **not installed**, press **Install proxy**. The panel shows the version, the source and the target (`~/.local/bin`), and downloads nothing until you confirm. It installs the release the mod was made for, checks its SHA256, and never replaces a binary you already have. Without a published binary (macOS, ARM), use [Cargo](#cargo).
+3. Connect an account in a terminal: `local-proxy connect <provider> --account <alias>`.
+4. Press **Routing: off** to turn it on, or run `/proxy routing on`. It is off by default, and your choice holds for every session.
+
+With routing on:
+
+- The mod starts the proxy if it is down. All sessions share that one, and it keeps running after they close. Stop it with `local-proxy stop`; the next routed session starts it again.
+- Models of the proxy's catalog go to the proxy, those of subagents included. Claude models go there only if the proxy has a Claude account or a route for them. Otherwise they go straight to Anthropic, with your own login.
+- A request the proxy should get but cannot is refused with the cause. It never falls back to Anthropic.
+- Pick a model with `/proxy model <provider/model>`. To see the catalog in `/model`, press **Proxy models in /model** in the Status tab. It adds rows to your Claude Code `settings.json` after you confirm, and **Update list** refreshes them. Use those rows for Code Mode: it only accepts ids shaped like theirs.
+
+The Status tab names the proxy's state: not installed, installing, stopped, starting, running, incompatible (too old; run `local-proxy update`) or error, with the cause.
+
+To turn it off, press **Routing: on** or run `/proxy routing off`. Before you disable or uninstall the mod, press **Proxy models in /model** again to remove its rows: without the mod they stay in `settings.json` and point to models Anthropic does not have.
+
+Limits:
+
+- Where an organization manages Claude Code (managed settings, Team or Enterprise login), Claude Code keeps its requests from personal mods and routing has no effect. The panel says so after the first answer of the session.
+- A session already pointed elsewhere, by `launch`, `ANTHROPIC_BASE_URL` or another provider, is left alone.
+- `claude -p` and the SDK are routed too, but never install anything.
+- On a minimal Linux, the prebuilt binary also needs `libdbus-1.so.3` (`libdbus-1-3` on Debian and Ubuntu).
 
 ## Using with Cursor
 
