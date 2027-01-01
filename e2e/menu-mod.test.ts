@@ -18,8 +18,9 @@ let mock: MockUpstream;
 let proxy: ProxyHandle;
 
 // Nothing of the session running the tests may leak in: its endpoint above all.
+// `Path` too: beside our `PATH` it wins on Windows, and the installed proxy would run.
 const cleanEnv = Object.fromEntries(
-  Object.entries(process.env).filter(([name]) => !/^(claude|anthropic|local_proxy)|_proxy$/i.test(name)),
+  Object.entries(process.env).filter(([name]) => !/^(claude|anthropic|local_proxy)|_proxy$|^path$/i.test(name)),
 );
 
 /** A `claude -p` held open, asked over its control channel. */
