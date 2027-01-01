@@ -1,5 +1,5 @@
 export type ProxyStatus = { version: string; port: number; pid: number; model: string | null; effort: string | null }
-/** What the panel says about the proxy; `incompatible`: too old for this mod. */
+/** What the panel says about the proxy; `incompatible`: it or this mod is too old for the other. */
 export type ProxyState = 'absent' | 'installing' | 'stopped' | 'starting' | 'running' | 'incompatible' | 'error'
 export type SessionEffort = { model: string; value: string; source: 'selection' | 'request'; upstream: string | null } | null
 export type ProxyAccount = { provider: string; alias: string; is_default: boolean }

@@ -23,6 +23,12 @@ pub const VERSION: &str = if cfg!(debug_assertions) {
     env!("CARGO_PKG_VERSION")
 };
 
+/// Number of the contract between the proxy and the Claude Code mod.
+///
+/// Reported as `api` next to the version. Raise it, here and in the mod, only
+/// when a change breaks the other side: the mod refuses any other number.
+pub const MOD_API: u32 = 1;
+
 pub mod adapters;
 pub mod application;
 pub mod bootstrap;

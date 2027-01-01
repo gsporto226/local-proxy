@@ -17,6 +17,8 @@ const REPO = 'gsporto226/local-proxy'
  * installs. AGENTS.md ("Versão do proxy fixada no mod") says when to raise it.
  */
 export const REQUIRED_PROXY = '0.32.0'
+/** The contract this mod speaks with the proxy, `MOD_API` in src/lib.rs: both must report the same. */
+export const MOD_API = 1
 /** The first Claude Code that shows its own model requests to a mod. */
 const ROUTING_SINCE = '2.1.321'
 /** How the panel names each state. */
@@ -258,24 +260,37 @@ const isNewEnough = (version: unknown) =>
 const tooOld = (what: string, fix = '') =>
   new Unavailable('incompatible', `${what} is too old: this mod needs ${REQUIRED_PROXY} or newer. Run \`local-proxy update\`${fix}`)
 
+/**
+ * Why this mod cannot talk to a proxy, if it cannot, naming the side to update.
+ * `version` and `api` keep their place and meaning in every contract, so they
+ * are read before anything else in an answer.
+ */
+function mismatch(what: string, { version, api }: { version?: unknown; api?: unknown }, fix?: string) {
+  if (typeof api === 'number' && api > MOD_API) {
+    return new Unavailable('incompatible', `this mod is too old for ${what}. Run \`claude plugin marketplace update local-proxy\` and \`claude plugin update local-proxy@local-proxy\`, then restart Claude Code`)
+  }
+  return isNewEnough(version) && api === MOD_API ? undefined : tooOld(what, fix)
+}
+
 /** The configured proxy's address and whether something answers there, from the CLI: the port is its to know. */
 async function locate($: $) {
   const { exitCode, stdout, stderr } = await cli($, ['status', '--json'], 10_000)
-  let found
+  let report
   try {
-    const { address, state, version } = JSON.parse(stdout)
-    found = { url: new URL(address), isRunning: state === 'running', version }
+    report = JSON.parse(stdout) ?? {}
   } catch {
     // A release from before `--json` rejects it by name.
     if (exitCode !== 0 && !stderr.includes('--json')) throw new Unavailable('error', plain(stderr).trim() || `local-proxy status: exit ${exitCode}`)
     throw tooOld('the installed local-proxy')
   }
-  if (!isNewEnough(found.version)) throw tooOld(`the installed local-proxy ${found.version}`)
+  const wrong = mismatch(`the installed local-proxy ${report.version}`, report)
+  if (wrong) throw wrong
+  const url = new URL(report.address)
   // The routes the mod uses answer loopback peers only, and no one dials a LAN address from loopback.
-  if (!LOOPBACK.includes(found.url.hostname)) {
-    throw new Unavailable('error', `\`server.host\` in the local-proxy config is ${found.url.hostname}, where the proxy does not serve this mod. Set it to 127.0.0.1, or to 0.0.0.0 to serve your network too`)
+  if (!LOOPBACK.includes(url.hostname)) {
+    throw new Unavailable('error', `\`server.host\` in the local-proxy config is ${url.hostname}, where the proxy does not serve this mod. Set it to 127.0.0.1, or to 0.0.0.0 to serve your network too`)
   }
-  return { origin: found.url.origin, isRunning: found.isRunning }
+  return { origin: url.origin, isRunning: report.state === 'running' }
 }
 
 async function base($: $) {
@@ -289,12 +304,11 @@ async function askRoute($: $, at: string, model: string): Promise<boolean> {
       .catch(err => { throw unanswered(err, `nothing answers at ${at}; start it with \`local-proxy serve --background\``) })
     try { return JSON.parse(r.text) ?? {} } catch { return {} }
   }
-  const { proxy, version } = await get(`/admin/route?model=${encodeURIComponent(model)}`)
-  if (typeof proxy === 'boolean' && isNewEnough(version)) return proxy
-  const old = version ?? (await get('/admin/status')).version
-  throw old
-    ? tooOld(`the proxy at ${at} (${old})`, ', then `local-proxy stop`')
-    : new Unavailable('error', `another program answers at ${at}; change \`server.port\` in the local-proxy config`)
+  const answer = await get(`/admin/route?model=${encodeURIComponent(model)}`)
+  const about = answer.version ? answer : await get('/admin/status')
+  const wrong = about.version && mismatch(`the proxy at ${at} (${about.version})`, about, ', then `local-proxy stop`')
+  if (!wrong && typeof answer.proxy === 'boolean') return answer.proxy
+  throw wrong || new Unavailable('error', `another program answers at ${at}; change \`server.port\` in the local-proxy config`)
 }
 
 async function note($: $, state: ProxyState, message: string | null = null) {

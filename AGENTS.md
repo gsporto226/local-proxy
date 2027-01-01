@@ -90,6 +90,14 @@ mod aceita e também a tag que o botão "Install proxy" baixa (`v` + versão).
   se identificam como `<versão>-dev` e são aceitos com qualquer número: é o que
   deixa o desenvolvimento e o e2e funcionarem antes do release. Um
   `cargo build --release` local não tem o sufixo e segue a regra dos usuários.
+- `MOD_API` (em `src/lib.rs` e em `claude-mod/hooks/register.tsx`) é o número do
+  contrato entre os dois. O mod só aceita um proxy com o mesmo número e, se não
+  bater, diz qual lado atualizar. Aumente-o nos dois arquivos, e só então,
+  quando uma mudança quebrar o outro lado: rota, campo ou cabeçalho que o mod
+  usa removido ou com outro sentido. Campo ou rota novos e opcionais não contam.
+  Nunca mude `version` e `api` nas respostas: é por eles que um mod antigo
+  descobre que precisa ser atualizado. Ao aumentar `MOD_API`, aumente também
+  `REQUIRED_PROXY` para o primeiro release com o número novo.
 - Ao mudar `install.sh` ou `install.ps1`, copie-os para `claude-mod/scripts/`;
   `e2e/install.test.ts` (no CI) falha se divergirem.
 

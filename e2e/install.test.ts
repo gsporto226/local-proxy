@@ -290,6 +290,8 @@ describe("installing from the mod", () => {
     // Not a literal: the mod is type-checked against Claude Code's types, not here.
     const mod = await import(join(ROOT, "claude-mod", "hooks", "register.tsx"));
     tags = [`v${mod.REQUIRED_PROXY}`];
+    // The mod and the proxy of one commit must speak the same contract.
+    expect(readFileSync(join(ROOT, "src", "lib.rs"), "utf8")).toContain(`pub const MOD_API: u32 = ${mod.MOD_API};`);
 
     const { dir, env: isolated } = isolatedConfigDir();
     const port = await findFreePort();

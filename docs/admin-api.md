@@ -8,7 +8,7 @@ and `stop`), default `8787`. In a session already pointed at the proxy, the
 Claude Code mod finds it through Claude's own `ANTHROPIC_BASE_URL` or
 `HTTPS_PROXY` (loopback only), if its port is `LOCAL_PROXY_PORT` or
 `/admin/status` answers there. In any other session it asks
-`local-proxy status --json`, which prints `{ state, address, version }`.
+`local-proxy status --json`, which prints `{ state, address, version, api }`.
 
 Every `version` the proxy reports ends in `-dev` in a debug build.
 
@@ -49,18 +49,24 @@ session. Omitting `session_id` keeps the existing all-sessions behavior.
 
 | Route | Response |
 | --- | --- |
-| `GET /admin/status` | `{ version, port, pid, model, effort }` |
+| `GET /admin/status` | `{ version, api, port, pid, model, effort }` |
 | `GET /admin/accounts` | `[{ provider, alias, kind, is_default }]` (`kind`: `api`\|`oauth`) |
 | `GET /admin/providers` | `[{ name, format, accounts: [<account as above>] }]` (catalog + config, same data as `local-proxy providers`) |
 | `GET /admin/models` | `[string]` |
 | `GET /admin/model-context?model=<id>` | `{ provider, model, context_window }` from the running router; the window is a token count or `null` when unknown. Accepts gateway IDs and route aliases. |
-| `GET /admin/route?model=<id>` | `{ proxy, version }`: `proxy` is `true` if a request for this model belongs to the proxy, `false` if it should go on to Anthropic (a Claude model and no Claude account here). Ids may carry the gateway or Code Mode prefix. |
+| `GET /admin/route?model=<id>` | `{ proxy, version, api }`: `proxy` is `true` if a request for this model belongs to the proxy, `false` if it should go on to Anthropic (a Claude model and no Claude account here). Ids may carry the gateway or Code Mode prefix. |
 | `GET /admin/stats?since=day\|week\|month\|all[&session_id=...]` | same JSON as `local-proxy stats --json`; optional session filter; `null` before any stats exist |
 | `GET /admin/stats?since=session&session_id=...` | Stats for the full Claude Code session; `session_id` is required |
 | `GET /admin/rate-limits` | `{ h5, week }` (percent, nullable) |
 | `GET /admin/account-usage` | Account quota snapshots for ChatGPT and Claude subscriptions. Results are cached for 60 seconds. |
 | `GET /admin/logs?n=200` | `{ lines: [string] }` |
 | `GET /admin/session/{id}` | `{ account: { provider: alias }, effort, stats }` for that session |
+
+`api` is the number of the contract with the Claude Code mod (now `1`). It
+changes only when a change on one side breaks the other, not with each release.
+The mod refuses a proxy with another number and names the side to update: the
+proxy if its number is lower or missing, the mod if it is higher. `version` and
+`api` keep their name and meaning in every contract.
 
 ## Writes
 

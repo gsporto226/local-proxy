@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
-import { cacheTokenText, formatResetTime, fuzzyMatch, meter, plain, providerOrder, REQUIRED_PROXY, route, tailFit } from './register'
+import { cacheTokenText, formatResetTime, fuzzyMatch, meter, MOD_API, plain, providerOrder, REQUIRED_PROXY, route, tailFit } from './register'
 import { menuSettings } from './menu-settings'
 
 const BASE = 'http://127.0.0.1:9999'
@@ -64,7 +64,7 @@ function mockProxy(on: On, opts: { sse?: string[]; baseUrl?: string; routes?: Re
     spawned.push(e.argv.join(' '))
     const ran = await opts.run?.(e.argv.join(' '), e.init?.cwd, e.init?.env)
     if (typeof ran === 'string') return { deny: ran }
-    return { value: { exitCode: 0, stdout: opts.stdout ?? JSON.stringify({ state: 'running', address: BASE, version: REQUIRED_PROXY }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false, ...ran } }
+    return { value: { exitCode: 0, stdout: opts.stdout ?? JSON.stringify({ state: 'running', address: BASE, version: REQUIRED_PROXY, api: MOD_API }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false, ...ran } }
   })
   // `mockFiles` answers fs events itself; an event is hooked once per test.
   if (!opts.hasDisk) on('fs.exists', () => ({ value: typeof opts.installed === 'function' ? opts.installed() : opts.installed ?? false }))
@@ -475,7 +475,7 @@ test('a headless session without a proxy stays inert', async ($, on) => {
   expect([commands, calls, spawned]).toEqual([[], [], []])
 })
 
-const ROUTED = { ...ROUTES, 'GET /admin/route?model=probe': { proxy: false, version: REQUIRED_PROXY }, 'GET /admin/route?model=anthropic%3Aopenai%2Fgpt-x': { proxy: true, version: REQUIRED_PROXY }, 'GET /admin/route?model=openai%2Fgpt-x': { proxy: true, version: REQUIRED_PROXY }, 'GET /admin/route?model=claude-haiku-4-5': { proxy: false, version: REQUIRED_PROXY } }
+const ROUTED = { ...ROUTES, 'GET /admin/route?model=probe': { proxy: false, version: REQUIRED_PROXY, api: MOD_API }, 'GET /admin/route?model=anthropic%3Aopenai%2Fgpt-x': { proxy: true, version: REQUIRED_PROXY, api: MOD_API }, 'GET /admin/route?model=openai%2Fgpt-x': { proxy: true, version: REQUIRED_PROXY, api: MOD_API }, 'GET /admin/route?model=claude-haiku-4-5': { proxy: false, version: REQUIRED_PROXY, api: MOD_API } }
 
 test('routing is off until the panel turns it on, and the choice is stored', async ($, on) => {
   mockProxy(on, { baseUrl: '', routes: ROUTED })
@@ -517,7 +517,7 @@ function stoppedMachine(serve: () => object | Promise<object> = () => ({})) {
     routes: ROUTED,
     down: () => !up,
     run: async (command: string) => {
-      if (command.endsWith('status --json')) return { stdout: JSON.stringify({ state: up ? 'running' : 'stopped', address: BASE, version: REQUIRED_PROXY }) }
+      if (command.endsWith('status --json')) return { stdout: JSON.stringify({ state: up ? 'running' : 'stopped', address: BASE, version: REQUIRED_PROXY, api: MOD_API }) }
       const ran = await serve()
       up = !('exitCode' in ran)
       return ran
@@ -589,7 +589,7 @@ function bareMachine(installer: () => object | Promise<object> = () => ({}), sta
       }
       if (command.startsWith('local-proxy')) return 'spawn local-proxy ENOENT'
       if (command.endsWith('serve --background')) isUp = true
-      return { stdout: JSON.stringify({ state: isUp ? 'running' : 'stopped', address: BASE, version: REQUIRED_PROXY }), ...status }
+      return { stdout: JSON.stringify({ state: isUp ? 'running' : 'stopped', address: BASE, version: REQUIRED_PROXY, api: MOD_API }), ...status }
     },
   }
 }
@@ -699,7 +699,12 @@ for (const [state, detail, opts] of [
   ['incompatible', /\(0\.25\.2\) is too old.*needs 0\.32\.0.*local-proxy stop/, { routes: OLD }],
   ['incompatible', /\(0\.31\.9\) is too old.*local-proxy stop/, { routes: { ...ROUTED, 'GET /admin/route?model=probe': { proxy: false, version: '0.31.9' } } }],
   ['incompatible', /installed local-proxy 0\.31\.9 is too old/, { stdout: JSON.stringify({ state: 'running', address: BASE, version: '0.31.9' }) }],
-  ['error', /server\.host.* is 192\.168\.1\.5, .*127\.0\.0\.1/, { stdout: JSON.stringify({ state: 'running', address: 'http://192.168.1.5:9999', version: REQUIRED_PROXY }) }],
+  // Another contract: the side with the lower number is the one to update, whatever else the answer holds.
+  ['incompatible', /this mod is too old for the installed local-proxy 9\.0\.0.*claude plugin update/, { stdout: JSON.stringify({ version: '9.0.0', api: MOD_API + 1 }) }],
+  ['incompatible', /this mod is too old for the proxy at .*\(9\.0\.0\).*claude plugin update/, { routes: { ...ROUTED, 'GET /admin/route?model=probe': { version: '9.0.0', api: MOD_API + 1 } } }],
+  ['incompatible', /installed local-proxy 9\.0\.0 is too old.*local-proxy update/, { stdout: JSON.stringify({ state: 'running', address: BASE, version: '9.0.0', api: MOD_API - 1 }) }],
+  ['incompatible', /installed local-proxy 0\.31\.0-dev is too old/, { stdout: JSON.stringify({ state: 'running', address: BASE, version: '0.31.0-dev' }) }],
+  ['error', /server\.host.* is 192\.168\.1\.5, .*127\.0\.0\.1/, { stdout: JSON.stringify({ state: 'running', address: 'http://192.168.1.5:9999', version: REQUIRED_PROXY, api: MOD_API }) }],
   ['error', /another program answers/, { routes: {} }],
   ['error', /invalid config/, { run: () => ({ exitCode: 1, stdout: '', stderr: 'invalid config' }) }],
   ['error', /did not come up/, stoppedMachine(() => ({ exitCode: 1, stderr: 'proxy did not come up' }))],
@@ -718,7 +723,7 @@ for (const [state, detail, opts] of [
 
 test('a debug build of the proxy is taken whatever its number', async ($, on) => {
   const version = '0.31.0-dev'
-  mockProxy(on, { baseUrl: '', stdout: JSON.stringify({ state: 'running', address: BASE, version }), routes: { ...ROUTED, 'GET /admin/route?model=probe': { proxy: false, version } } })
+  mockProxy(on, { baseUrl: '', stdout: JSON.stringify({ state: 'running', address: BASE, version, api: MOD_API }), routes: { ...ROUTED, 'GET /admin/route?model=probe': { proxy: false, version, api: MOD_API } } })
   await start($)
   await $.command.run(run('routing on'))
   const ui = await statusPane($)
@@ -814,12 +819,12 @@ async function send(model: string | undefined, opts: { url?: string; on?: boolea
     store: { get: async () => opts.on ?? true },
     env: { get: async (name: string) => name === 'ANTHROPIC_BASE_URL' ? opts.baseUrl : undefined },
     state: { get: async () => ({ value: undefined, version: 0 }), set: async () => ({ isSet: true, version: 1 }) },
-    process: { run: async () => ({ exitCode: 0, stdout: opts.status ?? JSON.stringify({ address: BASE, version: REQUIRED_PROXY }), stderr: '' }) },
+    process: { run: async () => ({ exitCode: 0, stdout: opts.status ?? JSON.stringify({ address: BASE, version: REQUIRED_PROXY, api: MOD_API }), stderr: '' }) },
     http: { fetch: async (url: string) => {
       if (opts.pointed && url.startsWith(opts.baseUrl!)) return { ok: true, status: 200, headers: {}, text: opts.pointed() }
       if (opts.reply === 'down') throw new Error('$.http.fetch failed: ECONNREFUSED: Unable to connect')
       if (opts.reply === 'policy') throw new Error("$.http.fetch: refused: Couldn't verify your organization's policy")
-      return { ok: true, status: 200, headers: {}, text: JSON.stringify(opts.reply ?? { proxy: true, version: REQUIRED_PROXY }) }
+      return { ok: true, status: 200, headers: {}, text: JSON.stringify(opts.reply ?? { proxy: true, version: REQUIRED_PROXY, api: MOD_API }) }
     } },
   }
   const next = Object.assign(async (e: any) => { sent.push(e); if (opts.lost) throw new Error('$.http.fetch failed: ECONNRESET'); return { value: { status: 200, ok: true, headers: {}, text: '' } } }, { origin: { plugin: opts.from ?? 'engine' }, signal: { aborted: !!opts.isAborted } })
@@ -867,7 +872,7 @@ test('a routed request goes to the proxy uncompressed, marked and without the wi
 test('everything the mod does not route goes on untouched', async () => {
   for (const opts of [
     { on: false },
-    { reply: { proxy: false, version: REQUIRED_PROXY } },
+    { reply: { proxy: false, version: REQUIRED_PROXY, api: MOD_API } },
     { from: 'another-plugin' },
     { url: 'https://api.anthropic.com/api/oauth/profile' },
     { url: 'https://api.anthropic.com/v1/messages/batches' },
@@ -885,6 +890,7 @@ test('a request the mod cannot route is refused with the cause, never sent', asy
     ['openai/gpt-x', { reply: 'policy' }, /Claude Code refused the mod's request: Couldn't verify your organization's policy/],
     ['openai/gpt-x', { reply: { version: '0.31.0' } }, /too old/],
     ['openai/gpt-x', { reply: { proxy: true, version: '0.31.0' } }, /too old/],
+    ['openai/gpt-x', { reply: { proxy: true, version: '9.0.0', api: MOD_API + 1 } }, /this mod is too old/],
     ['openai/gpt-x', { reply: 'down', status: 'running' }, /too old/],
     [undefined, {}, /JSON/],
   ] as const) {

@@ -460,7 +460,7 @@ With routing on:
 - A request the proxy should get but cannot is refused with the cause. It never falls back to Anthropic. One lost halfway, because the proxy stopped, is not sent again either: the proxy may already have acted on it.
 - Pick a model with `/proxy model <provider/model>`. To see the catalog in `/model`, press **Proxy models in /model** in the Status tab. It adds rows to your Claude Code `settings.json` after you confirm, and **Update list** refreshes them. Use those rows for Code Mode: it only accepts ids shaped like theirs. In exchange, Claude Code takes them for a Claude model and applies that model's context window; a model picked with `/proxy model` gets its own.
 
-The Status tab names the proxy's state: not installed, installing, stopped, starting, running, incompatible (too old; run `local-proxy update`) or error, with the cause.
+The Status tab names the proxy's state: not installed, installing, stopped, starting, running, incompatible or error, with the cause. Incompatible means that the proxy or the mod is too old for the other; the panel says which one to update and how.
 
 To turn it off, press **Routing: on** or run `/proxy routing off`. Before you disable or uninstall the mod, press **Proxy models in /model** again to remove its rows: without the mod they stay in `settings.json` and point to models Anthropic does not have.
 

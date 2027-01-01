@@ -149,7 +149,7 @@ describe.skipIf(!CLAUDE)("e2e: routing from the mod", () => {
     const dying = createServer((socket) => socket.on("error", () => {}).on("data", (chunk) => {
       const line = chunk.toString().split("\r\n", 1)[0]!;
       if (line.startsWith("GET ")) {
-        const body = JSON.stringify({ proxy: true, version: "99.0.0" });
+        const body = JSON.stringify({ proxy: true, version: "99.0.0", api: 1 });
         socket.end(`HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: ${body.length}\r\nconnection: close\r\n\r\n${body}`);
       } else {
         if (line.startsWith("POST /mod/v1/messages")) posts++;

@@ -932,13 +932,14 @@ fn configured_address(config: &Config) -> (String, bool) {
 }
 
 /// The `status --json` report: where a local client reaches the proxy, whether
-/// something answers there, and this binary's version.
+/// something answers there, and this binary's version and mod contract.
 fn status_json(config: &Config) -> serde_json::Value {
     let (address, running) = configured_address(config);
     serde_json::json!({
         "state": if running { "running" } else { "stopped" },
         "address": address,
         "version": crate::VERSION,
+        "api": crate::MOD_API,
     })
 }
 
@@ -2261,6 +2262,7 @@ mod tests {
         assert_eq!(report["state"], "running");
         assert_eq!(report["address"], format!("http://127.0.0.1:{port}"));
         assert_eq!(report["version"], crate::VERSION);
+        assert_eq!(report["api"], crate::MOD_API);
 
         drop(listener);
         assert_eq!(status_json(&config)["state"], "stopped");

@@ -83,6 +83,7 @@ fn message(msg: String) -> Json<Value> {
 async fn status(State(app): State<AppState>) -> Json<Value> {
     let mut out = commands::config_json(&app).await;
     out["version"] = json!(crate::VERSION);
+    out["api"] = json!(crate::MOD_API);
     out["port"] = json!(app.port());
     out["pid"] = json!(std::process::id());
     Json(out)
@@ -147,12 +148,12 @@ async fn model_context(
 }
 
 /// Whether the mod must send a request for this model here (`proxy: true`) or
-/// leave it on its way to Anthropic. The version lets the mod turn down a proxy
-/// older than it needs without asking again.
+/// leave it on its way to Anthropic. The version and contract number let the mod
+/// turn down a proxy it does not match without asking again.
 async fn route(State(app): State<AppState>, Query(query): Query<ModelContextQuery>) -> Json<Value> {
     let state = app.snapshot().await;
     let proxy = crate::application::proxy::serves_model(&state, &query.model);
-    Json(json!({ "proxy": proxy, "version": crate::VERSION }))
+    Json(json!({ "proxy": proxy, "version": crate::VERSION, "api": crate::MOD_API }))
 }
 
 #[derive(Deserialize)]
