@@ -3,11 +3,11 @@
 // plugin loaded beneath the mod, what would have been Anthropic. No request
 // leaves the machine. Skipped where the `claude` CLI is not installed.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 
-import { authStorePath, BINARY, findFreePort, isolatedConfigDir, startProxy, type ProxyHandle } from "./helpers";
+import { authStorePath, BINARY, findFreePort, isolatedConfigDir, removeDir, startProxy, type ProxyHandle } from "./helpers";
 import { mockConfig, startMockUpstream, type MockUpstream } from "./mock-upstream";
 
 const CLAUDE = Bun.which("claude");
@@ -20,17 +20,6 @@ let proxy: ProxyHandle;
 const cleanEnv = Object.fromEntries(
   Object.entries(process.env).filter(([name]) => !/^(claude|anthropic|local_proxy)|_proxy$/i.test(name)),
 );
-
-/** Best effort: Windows holds on to the files of a process for a while after it ends. */
-async function remove(dir: string) {
-  for (let tries = 0; tries < 30; tries++) {
-    try {
-      return rmSync(dir, { recursive: true, force: true });
-    } catch {
-      await Bun.sleep(200);
-    }
-  }
-}
 
 /** One `claude -p` over `prompts`, each sent once the one before is answered. */
 async function session(prompts: string[], env: Record<string, string> = {}, args: string[] = []) {
@@ -108,7 +97,7 @@ describe.skipIf(!CLAUDE)("e2e: routing from the mod", () => {
   afterAll(async () => {
     if (proxy) await stop();
     mock?.stop();
-    for (const dir of [configDir, claudeDir]) await remove(dir);
+    for (const dir of [configDir, claudeDir]) await removeDir(dir);
   });
 
   test("off by default; turned on, it holds for later sessions", async () => {
@@ -168,7 +157,7 @@ describe.skipIf(!CLAUDE)("e2e: routing from the mod", () => {
     await stop();
     const off = mkdtempSync(join(tmpdir(), "claude-routing-off-"));
     const { answers, output } = await session(["hi"], { CLAUDE_CONFIG_DIR: off }, ["--model", "claude-sonnet-4-5"]);
-    await remove(off);
+    await removeDir(off);
     expect(answers, output).toEqual(["REACHED-ANTHROPIC"]);
     expect(await servingPid()).toBeUndefined();
   }, 90_000);
@@ -190,6 +179,6 @@ describe.skipIf(!CLAUDE)("e2e: routing from the mod", () => {
     const found = await session(["hi"], env, ["--model", "gpt-via-anthropic"]);
     expect(found.answers, found.output).toEqual(["oi"]);
     await stop();
-    await remove(home);
+    await removeDir(home);
   }, 200_000);
 });

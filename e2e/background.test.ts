@@ -1,10 +1,10 @@
 // `serve --background`: what the mod relies on to share one proxy between
 // sessions. It returns once the proxy answers, whoever started it.
 import { afterEach, expect, test } from "bun:test";
-import { rmSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { authStorePath, findFreePort, isolatedConfigDir, runCli } from "./helpers";
+import { authStorePath, findFreePort, isolatedConfigDir, removeDir, runCli } from "./helpers";
 import { mockConfig } from "./mock-upstream";
 
 const cleanups: (() => unknown)[] = [];
@@ -19,7 +19,7 @@ async function setup() {
   writeFileSync(authStorePath(dir), JSON.stringify({ mock_openai: { type: "api", key: "k" } }));
   // Nothing listens at the upstream: starting must not need it.
   writeFileSync(join(dir, "config.yaml"), mockConfig("http://127.0.0.1:9").replace("port: 0", `port: ${port}`));
-  cleanups.push(() => rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
+  cleanups.push(() => removeDir(dir));
   const base = `http://127.0.0.1:${port}`;
   cleanups.unshift(async () => {
     const pid = await fetch(`${base}/admin/status`).then(async (r) => (await r.json()).pid, () => undefined);

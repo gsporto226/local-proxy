@@ -30,6 +30,17 @@ export function isolatedConfigDir(): { dir: string; env: Record<string, string> 
   return { dir, env: { LOCAL_PROXY_CONFIG_DIR: dir } };
 }
 
+/** Best effort: Windows holds on to the files of a process for a while after it ends. */
+export async function removeDir(dir: string) {
+  for (let tries = 0; tries < 30; tries++) {
+    try {
+      return rmSync(dir, { recursive: true, force: true });
+    } catch {
+      await Bun.sleep(200);
+    }
+  }
+}
+
 /** Path of the auth store inside an isolated config `dir`. */
 export function authStorePath(dir: string): string {
   return join(dir, "auth.json");

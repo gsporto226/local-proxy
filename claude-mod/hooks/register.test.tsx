@@ -568,7 +568,7 @@ for (const [state, detail, opts] of [
   ['error', /did not come up/, stoppedMachine(() => ({ exitCode: 1, stderr: 'proxy did not come up' }))],
 ] as const) {
   test(`the panel tells the proxy is ${state}: ${detail}`, async ($, on) => {
-    const { clock } = mockProxy(on, { routes: ROUTED, ...opts, baseUrl: '' })
+    const { clock } = mockProxy(on, { routes: ROUTED, ...(opts as object), baseUrl: '' })
     await start($)
     await clock.settle()
     const ui = await statusPane($)
