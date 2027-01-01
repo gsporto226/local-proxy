@@ -1,0 +1,1 @@
+{ "name": "fake-anthropic", "version": "0.0.0", "description": "Answers Claude Code's requests to api.anthropic.com, so a test sees what would have reached Anthropic" }

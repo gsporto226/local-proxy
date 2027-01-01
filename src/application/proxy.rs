@@ -112,6 +112,25 @@ pub fn passes_gateway_filter(id: &str) -> bool {
     id.contains("claude") || id.contains("anthropic")
 }
 
+/// Catalog providers that reach Claude itself, by API key or subscription.
+const CLAUDE_PROVIDERS: [&str; 2] = ["anthropic", "claude"];
+
+/// Whether a request for `model` belongs to the proxy, for a client that can
+/// also reach Anthropic directly (the Claude Code mod).
+///
+/// Everything does except Claude's own bare ids (`claude-opus-5-5`), which do
+/// only when the config routes them or a Claude account is connected here.
+#[must_use]
+pub fn serves_model(state: &RuntimeState, model: &str) -> bool {
+    let own_claude_id = model.to_ascii_lowercase().starts_with("claude")
+        && !model.contains('/')
+        && !model.starts_with(CODE_MODE_ID_PREFIX);
+    if !own_claude_id {
+        return true;
+    }
+    state.router.has_route(model) || CLAUDE_PROVIDERS.iter().any(|p| is_connected(state, p))
+}
+
 /// Resolve the model a request asks for to `(provider, upstream model,
 /// reasoning effort)`.
 ///
@@ -620,6 +639,41 @@ mod tests {
                 .as_deref(),
             Some("sk-proxy")
         );
+    }
+
+    #[test]
+    fn claude_ids_belong_to_the_proxy_only_with_a_route_or_a_claude_account() {
+        let route = Route {
+            model: "claude-routed".to_string(),
+            provider: "openai".to_string(),
+            ..Route::default()
+        };
+        let cfg = two_provider_config(None, vec![route]);
+        let mut state = state_with(cfg, openai_accounts(&["work"]));
+        for model in [
+            "openai/gpt-4o",
+            "gpt-4o",
+            "anthropic:openai/gpt-4o",
+            "claude-opus-5-5+openai/gpt-4o",
+            "anthropic/claude-sonnet-4-5",
+            "claude-routed",
+            "claude-routed[1m]",
+        ] {
+            assert!(serves_model(&state, model), "{model}");
+        }
+        assert!(!serves_model(&state, "claude-sonnet-4-5"));
+
+        let provider = Provider {
+            name: "claude".to_string(),
+            ..Provider::default()
+        };
+        let connected = account(&provider, "me", true);
+        let accounts = HashMap::from([(
+            "claude".to_string(),
+            HashMap::from([("me".to_string(), connected)]),
+        )]);
+        state.accounts = Arc::new(accounts);
+        assert!(serves_model(&state, "claude-sonnet-4-5"));
     }
 
     #[test]

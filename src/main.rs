@@ -112,7 +112,11 @@ enum Command {
         args: Vec<String>,
     },
     /// Show whether the background proxy is running
-    Status,
+    Status {
+        /// Print `{ state, address, version }` as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Stop the background proxy
     Stop,
     /// Show the tail of the proxy log file
@@ -287,7 +291,7 @@ fn main() -> miette::Result<()> {
             !no_forward,
             args,
         ),
-        Some(Command::Status) => cli::status(&ports, config),
+        Some(Command::Status { json }) => cli::status(&ports, config, json),
         Some(Command::Stop) => cli::stop(&ports, config),
         Some(Command::Logs { lines }) => cli::logs(&ports, lines),
         Some(Command::Models) => cli::models(&ports, &config),

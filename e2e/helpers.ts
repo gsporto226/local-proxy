@@ -2,7 +2,7 @@ import { spawn, type Subprocess } from "bun";
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 
 export const BINARY = join(
   import.meta.dir,
@@ -28,6 +28,39 @@ export function isolatedConfigDir(): { dir: string; env: Record<string, string> 
   // suite's auth store.
   const dir = mkdtempSync(join(tmpdir(), "local-proxy-cfg-"));
   return { dir, env: { LOCAL_PROXY_CONFIG_DIR: dir } };
+}
+
+/**
+ * The env of the tests without what a session running them would leak in: its
+ * endpoint above all. `Path` too: beside a `PATH` it wins on Windows, and the
+ * installed proxy would run.
+ */
+export const cleanEnv = Object.fromEntries(
+  Object.entries(process.env).filter(([name]) => !/^(claude|anthropic|local_proxy)|_proxy$|^path$/i.test(name)),
+);
+
+/** For a plain `claude` with its config in `claudeDir`, whose mod finds this build's CLI in PATH. */
+export function claudeEnv(claudeDir: string, env: Record<string, string> = {}): Record<string, string | undefined> {
+  return {
+    ...cleanEnv,
+    PATH: `${dirname(BINARY)}${delimiter}${process.env.PATH}`,
+    CLAUDE_CONFIG_DIR: claudeDir,
+    // Not a fake subscription token: with one, Claude Code asks Anthropic for the
+    // organization's policy and, unanswered, refuses every request a mod makes.
+    ANTHROPIC_API_KEY: "test-only",
+    ...env,
+  };
+}
+
+/** Best effort: Windows holds on to the files of a process for a while after it ends. */
+export async function removeDir(dir: string) {
+  for (let tries = 0; tries < 30; tries++) {
+    try {
+      return rmSync(dir, { recursive: true, force: true });
+    } catch {
+      await Bun.sleep(200);
+    }
+  }
 }
 
 /** Path of the auth store inside an isolated config `dir`. */

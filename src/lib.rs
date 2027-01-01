@@ -15,6 +15,20 @@
 /// `RUST_LOG=local_proxy=...` entry.
 pub const LOG_TARGET: &str = "local_proxy";
 
+/// The version this binary reports to clients. A debug build says so: it may
+/// hold what the next release will, so the mod's minimum does not apply to it.
+pub const VERSION: &str = if cfg!(debug_assertions) {
+    concat!(env!("CARGO_PKG_VERSION"), "-dev")
+} else {
+    env!("CARGO_PKG_VERSION")
+};
+
+/// Number of the contract between the proxy and the Claude Code mod.
+///
+/// Reported as `api` next to the version. Raise it, here and in the mod, only
+/// when a change breaks the other side: the mod refuses any other number.
+pub const MOD_API: u32 = 1;
+
 pub mod adapters;
 pub mod application;
 pub mod bootstrap;

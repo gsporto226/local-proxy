@@ -18,6 +18,7 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/chat/completions", post(proxy::chat_completions))
         .route("/v1/responses", post(proxy::responses))
         .route("/v1/models", get(proxy::models))
+        .merge(forward::mod_entry(state.clone()))
         .layer(tower_http::trace::TraceLayer::new_for_http())
         // Merged after the trace layer: the mod polls /admin, and tracing those
         // calls would feed its own `log` event stream back to it.

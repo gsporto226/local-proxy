@@ -1,7 +1,9 @@
 import { atom, read, update } from 'claude-code'
-import type { Elements, EngineInterface, Register } from 'claude-code'
+import type { Elements, EngineInterface, Hook, Register } from 'claude-code'
 
-import type { AccountUsageResult, CacheDiagnostic, ProxyAccount, ProxyCacheStats, ProxyPending, ProxyRateLimits, ProxyStats, ProxyStatsWindow, ProxyStatus, ProxyStatusline } from '../types'
+import { isMenuRow, menuSettings, parseSettings, PROXY_ID } from './menu-settings'
+import type { CatalogModel } from './menu-settings'
+import type { AccountUsageResult, CacheDiagnostic, ProxyAccount, ProxyCacheStats, ProxyMenu, ProxyPending, ProxyRateLimits, ProxyState, ProxyStats, ProxyStatsWindow, ProxyStatus, ProxyStatusline } from '../types'
 
 type $ = EngineInterface
 
@@ -9,6 +11,26 @@ const PANE = 'proxy'
 const TABS = ['Status', 'Accounts', 'Usage', 'Logs', 'Config'] as const
 const KEY_COLS = 18
 const BAR_COLS = 40
+const REPO = 'gsporto226/local-proxy'
+/**
+ * The first proxy release this mod can route to, and the one "Install proxy"
+ * installs. AGENTS.md ("Versão do proxy fixada no mod") says when to raise it.
+ */
+export const REQUIRED_PROXY = '0.32.0'
+/** The contract this mod speaks with the proxy, `MOD_API` in src/lib.rs: both must report the same. */
+export const MOD_API = 1
+/** The first Claude Code that shows its own model requests to a mod. */
+const ROUTING_SINCE = '2.1.321'
+/** How the panel names each state. */
+const STATES: Record<ProxyState, string> = {
+  absent: 'not installed',
+  installing: 'installing…',
+  stopped: 'stopped',
+  starting: 'starting…',
+  running: 'running',
+  incompatible: 'incompatible',
+  error: 'error',
+}
 
 /** Block meter like Claude's /usage bars: eighths for a smooth edge. */
 export function meter(pct: number, cols: number) {
@@ -105,11 +127,18 @@ const rate = atom({ plugin: 'local-proxy', key: 'rate' } as const, null)
 const logs = atom({ plugin: 'local-proxy', key: 'logs' } as const, [])
 const confirm = atom({ plugin: 'local-proxy', key: 'confirm' } as const, null)
 const error = atom({ plugin: 'local-proxy', key: 'error' } as const, null)
+const proxyState = atom({ plugin: 'local-proxy', key: 'proxyState' } as const, 'stopped')
+const routing = atom({ plugin: 'local-proxy', key: 'routing' } as const, false)
+const bypassed = atom({ plugin: 'local-proxy', key: 'bypassed' } as const, false)
+const menu = atom({ plugin: 'local-proxy', key: 'menu' } as const, { rows: 0, isStale: false })
 const accountFilter = atom({ plugin: 'local-proxy', key: 'accountFilter' } as const, '')
 
-// The proxy this session talks to: Claude's own base URL, when it is a loopback
-// address (where `launch`/`serve` put it). Undefined means no proxy connection.
+// The proxy this session talks to: the one it was launched through, else the
+// configured one once routing or the panel needed it. Undefined: none so far.
 let origin: string | undefined
+// The proxy Claude Code itself was pointed at (`launch`), once that is known:
+// such a session already reaches it, so the mod must not reroute its requests.
+let launched: Promise<string | undefined> | undefined
 let originalContextWindow: string | undefined
 let contextWindowApplied = false
 
@@ -122,7 +151,8 @@ async function syncContextWindow($: $) {
   }
   try {
     const model = await $.session.model()
-    if (!model) return await restore()
+    // A model left to Anthropic keeps Claude Code's own window.
+    if (!model || (!(await isLaunched($)) && !(await isRouting($) && await proxyServes($, model)))) return await restore()
     const data = await api<{ context_window: unknown }>($, 'GET', `/admin/model-context?model=${encodeURIComponent(model)}`)
     const window = data.context_window
     if (typeof window !== 'number' || !Number.isSafeInteger(window) || window <= 0) return await restore()
@@ -134,6 +164,9 @@ async function syncContextWindow($: $) {
   }
 }
 
+const LOOPBACK = ['127.0.0.1', 'localhost', '[::1]']
+
+/** The proxy Claude Code was pointed at, if any; throws when that cannot be told. */
 async function detect($: $) {
   // Base-URL launch sets ANTHROPIC_BASE_URL; forward launch (Code Mode) sets only HTTPS_PROXY.
   const raw = (await $.env.get('ANTHROPIC_BASE_URL')) || (await $.env.get('HTTPS_PROXY'))
@@ -143,21 +176,430 @@ async function detect($: $) {
   } catch {
     return undefined
   }
-  if (!['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) return undefined
-  // Only local-proxy answers /admin/status with a version; another local gateway does not.
-  const r = await $.http.fetch(`${url.origin}/admin/status`, { method: 'GET' }).catch(() => null)
-  return r?.ok && JSON.parse(r.text || '{}').version ? url.origin : undefined
+  if (!LOOPBACK.includes(url.hostname)) return undefined
+  // `launch` also names its proxy's port: no need to ask, so no way to get it wrong.
+  if (url.port && url.port === (await $.env.get('LOCAL_PROXY_PORT'))) return url.origin
+  const r = await $.http.fetch(`${url.origin}/admin/status`, { method: 'GET', timeoutMs: 5000 }).catch(err => {
+    // Nobody there, or a program that hangs up on a plain request. A timeout or
+    // a refusal of Claude Code's own says nothing about who is there.
+    if (/ECONNREFUSED|ECONNRESET|closed/i.test(messageOf(err))) return null
+    throw new Error(`could not tell whether this session was launched through local-proxy: ${messageOf(err)}`)
+  })
+  // Only local-proxy answers with a version; another local gateway does not, nor always in JSON.
+  try {
+    return r?.ok && JSON.parse(r.text).version ? url.origin : undefined
+  } catch {
+    return undefined
+  }
 }
 
-async function base() {
-  return origin ?? 'http://127.0.0.1:8787'
+/** `detect`, settled once per load; a failure to tell is not kept, so the next call asks again. */
+function ownProxy($: $) {
+  return launched ??= detect($).then(at => {
+    if (at) origin = at
+    return at
+  }, err => {
+    launched = undefined
+    throw err
+  })
+}
+/** For what sends no model request, a session that cannot tell yet counts as not launched. */
+const isLaunched = ($: $) => ownProxy($).then(Boolean, () => false)
+
+/** Why the proxy cannot be used: the state the panel shows, and the cause with what to do. */
+class Unavailable extends Error {
+  constructor(readonly state: ProxyState, message: string) {
+    super(message)
+  }
+}
+/** A request of the mod's that got no answer: refused by Claude Code itself, or nobody there. */
+function unanswered(err: unknown, otherwise: string) {
+  const refused = /refused: (.+)/.exec(messageOf(err))?.[1]
+  return refused ? new Unavailable('error', `Claude Code refused the mod's request: ${refused}`) : new Unavailable('stopped', otherwise)
+}
+const stateOf = (err: unknown): ProxyState => err instanceof Unavailable ? err.state : 'error'
+const messageOf = (err: unknown) => err instanceof Error ? err.message : String(err)
+
+/** The home folder, as the CLI sees it, and where the installer puts the binary in it. */
+async function places($: $) {
+  const isWindows = (await $.env.get('OS')) === 'Windows_NT'
+  const home = isWindows ? await $.env.get('USERPROFILE') : await $.env.get('HOME')
+  const dir = `${home}/.local/bin`
+  return { isWindows, home, dir, installed: `${dir}/local-proxy${isWindows ? '.exe' : ''}` }
+}
+
+/**
+ * Runs the CLI from PATH, else from where the installer puts it. In the home
+ * folder unless told otherwise: the CLI takes a `config.yaml` where it runs as
+ * its own, and the shared proxy's must not depend on the session's directory.
+ */
+async function cli($: $, args: readonly string[], timeoutMs: number, cwd?: string) {
+  const { home, installed } = await places($)
+  for (const command of home ? ['local-proxy', installed] : ['local-proxy']) {
+    // Windows runs a missing path through a shell, whose error is localized text.
+    if (command === installed && !(await $.fs.exists(installed).catch(() => false))) break
+    try {
+      return await $.process.run([command, ...args], { timeoutMs, ...(cwd ?? home ? { cwd: cwd ?? home } : {}) })
+    } catch (err) {
+      // The installed file exists: "not found" there is its loader, missing on this system.
+      if (command === installed || !/ENOENT|not found/i.test(String(err))) throw new Unavailable('error', `could not run ${command}: ${messageOf(err)}`)
+    }
+  }
+  throw new Unavailable('absent', 'local-proxy is not installed (looked in PATH and in ~/.local/bin); /proxy can install it')
+}
+
+/** `2.1.321` as one number; infinite for a version that does not read as a release. */
+function release(version: string) {
+  const parts = /^(\d+)\.(\d+)\.(\d+)/.exec(version)
+  return parts ? Number(parts[1]) * 1e8 + Number(parts[2]) * 1e4 + Number(parts[3]) : Infinity
+}
+
+/** A debug build (`-dev`) is numbered after the last release but may hold the next one. */
+const isNewEnough = (version: unknown) =>
+  typeof version === 'string' && (version.endsWith('-dev') || release(version) >= release(REQUIRED_PROXY))
+const tooOld = (what: string, fix = '') =>
+  new Unavailable('incompatible', `${what} is too old: this mod needs ${REQUIRED_PROXY} or newer. Run \`local-proxy update\`${fix}`)
+
+/**
+ * Why this mod cannot talk to a proxy, if it cannot, naming the side to update.
+ * `version` and `api` keep their place and meaning in every contract, so they
+ * are read before anything else in an answer.
+ */
+function mismatch(what: string, { version, api }: { version?: unknown; api?: unknown }, fix?: string) {
+  if (typeof api === 'number' && api > MOD_API) {
+    return new Unavailable('incompatible', `this mod is too old for ${what}. Run \`claude plugin marketplace update local-proxy\` and \`claude plugin update local-proxy@local-proxy\`, then restart Claude Code`)
+  }
+  return isNewEnough(version) && api === MOD_API ? undefined : tooOld(what, fix)
+}
+
+/** The configured proxy's address and whether something answers there, from the CLI: the port is its to know. */
+async function locate($: $) {
+  const { exitCode, stdout, stderr } = await cli($, ['status', '--json'], 10_000)
+  let report
+  try {
+    report = JSON.parse(stdout) ?? {}
+  } catch {
+    // A release from before `--json` rejects it by name.
+    if (exitCode !== 0 && !stderr.includes('--json')) throw new Unavailable('error', plain(stderr).trim() || `local-proxy status: exit ${exitCode}`)
+    throw tooOld('the installed local-proxy')
+  }
+  const wrong = mismatch(`the installed local-proxy ${report.version}`, report)
+  if (wrong) throw wrong
+  const url = new URL(report.address)
+  // The routes the mod uses answer loopback peers only, and no one dials a LAN address from loopback.
+  if (!LOOPBACK.includes(url.hostname)) {
+    throw new Unavailable('error', `\`server.host\` in the local-proxy config is ${url.hostname}, where the proxy does not serve this mod. Set it to 127.0.0.1, or to 0.0.0.0 to serve your network too`)
+  }
+  return { origin: url.origin, isRunning: report.state === 'running' }
+}
+
+async function base($: $) {
+  return origin ??= (await locate($)).origin
+}
+
+/** Whether the proxy at `at` serves `model`; throws when it cannot say. */
+async function askRoute($: $, at: string, model: string): Promise<boolean> {
+  const get = async (path: string) => {
+    const r = await $.http.fetch(at + path, { method: 'GET', timeoutMs: 5000 })
+      .catch(err => { throw unanswered(err, `nothing answers at ${at}; start it with \`local-proxy serve --background\``) })
+    try { return JSON.parse(r.text) ?? {} } catch { return {} }
+  }
+  const answer = await get(`/admin/route?model=${encodeURIComponent(model)}`)
+  const about = answer.version ? answer : await get('/admin/status')
+  const wrong = about.version && mismatch(`the proxy at ${at} (${about.version})`, about, ', then `local-proxy stop`')
+  if (!wrong && typeof answer.proxy === 'boolean') return answer.proxy
+  throw wrong || new Unavailable('error', `another program answers at ${at}; change \`server.port\` in the local-proxy config`)
+}
+
+async function note($: $, state: ProxyState, message: string | null = null) {
+  if (changed('proxyState', state)) await update($, proxyState, () => state)
+  await update($, error, () => message)
+}
+
+// Starts and an install in flight: meanwhile a failed refresh says nothing new.
+let starting = 0
+let installing = false
+
+/**
+ * Makes sure the proxy is up, starting it if it is not, and returns its
+ * address. `serve --background` returns once the shared proxy answers, whoever
+ * started it, so the whole wait is a `$` call: a hook's own time (a
+ * `$.clock.sleep`, another hook's promise) ends at 10 s.
+ */
+async function connect($: $): Promise<string> {
+  if (installing) throw new Unavailable('installing', 'local-proxy is still being installed; try again once /proxy shows it running')
+  starting++
+  try {
+    const found = await locate($)
+    if (!found.isRunning) {
+      await note($, 'starting')
+      const { exitCode, stderr } = await cli($, ['serve', '--background'], 45_000)
+      if (exitCode !== 0) throw new Unavailable('error', plain(stderr).trim() || `local-proxy serve: exit ${exitCode}`)
+    }
+    await askRoute($, found.origin, 'probe')
+    await note($, 'running')
+    return origin = found.origin
+  } catch (err) {
+    await note($, stateOf(err), messageOf(err))
+    throw err
+  } finally {
+    starting--
+  }
+}
+
+/** How to install the pinned release on this machine; undefined where none is published for it. */
+async function installer($: $) {
+  const [{ sysname, machine }, { isWindows, home, dir, installed }] = await Promise.all([$.session.machine(), places($)])
+  if (!home || machine !== 'x86_64' || !(isWindows || sysname === 'Linux')) return undefined
+  const tag = `v${REQUIRED_PROXY}`
+  const script = `${$.plugin.root}/scripts/install.${isWindows ? 'ps1' : 'sh'}`
+  return {
+    tag,
+    source: `https://github.com/${REPO}/releases/tag/${tag}`,
+    target: isWindows ? installed.replaceAll('/', '\\') : installed,
+    argv: isWindows
+      // Paths travel in the environment, so none needs quoting. The catch keeps the message, without PowerShell's trace.
+      ? ['powershell', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command',
+        '[Console]::OutputEncoding = [Text.Encoding]::UTF8; try { & $env:LOCAL_PROXY_INSTALL_SCRIPT -Repo $env:LOCAL_PROXY_REPO -Tag $env:LOCAL_PROXY_INSTALL_TAG -InstallDir $env:LOCAL_PROXY_INSTALL_DIR } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }']
+      : ['bash', script, tag],
+    // All set here: what the person's own environment says must not change what they confirmed.
+    env: { LOCAL_PROXY_INSTALL_SCRIPT: script, LOCAL_PROXY_INSTALL_TAG: tag, LOCAL_PROXY_INSTALL_DIR: dir, LOCAL_PROXY_REPO: REPO, LOCAL_PROXY_SKIP_VERIFY: '' },
+  }
+}
+
+async function askInstall($: $) {
+  const plan = await installer($)
+  if (plan) await ask($, {
+    kind: 'install',
+    label: `Install local-proxy ${plan.tag}`,
+    detail: `This downloads it from ${plan.source}, checks its SHA256, writes ${plan.target} and starts it.`,
+  })
+}
+
+/** Installs the pinned release, once the person confirmed it, and starts the proxy. */
+export async function install($: $) {
+  if (installing) return
+  installing = true
+  let target: string | undefined
+  try {
+    await note($, 'installing')
+    // Another session may have installed it since the button was drawn: never replace a binary.
+    if (await locate($).then(() => false, err => stateOf(err) === 'absent')) {
+      const plan = await installer($)
+      if (!plan) throw new Error('no binary is published for this machine')
+      await note($, 'installing', `${plan.tag} to ${plan.target}`)
+      const { exitCode, stderr } = await $.process.run(plan.argv, { env: plan.env, timeoutMs: 600_000 })
+      if (exitCode !== 0) throw new Error(plain(stderr).trim() || `the installer ended with exit ${exitCode}`)
+      target = plan.target
+    }
+  } catch (err) {
+    return await note($, 'absent', `The install failed: ${messageOf(err)}`)
+  } finally {
+    installing = false
+  }
+  try {
+    await connect($)
+  } catch (err) {
+    if (target) await note($, 'error', `${target} was installed but does not start: ${messageOf(err)}`)
+  }
+}
+
+// Read from the store each time: another session may have changed it.
+const isRouting = async ($: $) => (await $.store.get('routing')) === true
+
+async function setRouting($: $, on: boolean) {
+  try {
+    await $.store.set('routing', on)
+    await update($, routing, () => on)
+    if (on && !(await isLaunched($))) {
+      await connect($)
+      await refresh($, true)
+    }
+    await syncContextWindow($)
+  } catch (err) {
+    await update($, error, () => messageOf(err))
+  }
+}
+
+/** The proxy's address when `model` is its to answer; starts it if it is down, throws when it cannot say. */
+async function proxyServes($: $, model: string): Promise<string | undefined> {
+  if (origin) {
+    const at = origin
+    try {
+      return await askRoute($, at, model) ? at : undefined
+    } catch (err) {
+      // It may have stopped, or come back on another port.
+      if (stateOf(err) !== 'stopped') throw err
+    }
+  }
+  const at = await connect($)
+  return await askRoute($, at, model) ? at : undefined
+}
+
+/** Answers a model request in the proxy's place. A 400 is shown as is and not retried. */
+function failure(message: string) {
+  return { value: {
+    status: 400,
+    ok: false,
+    headers: { 'content-type': 'application/json' },
+    text: JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: `local-proxy: ${message}.` } }),
+  } }
+}
+const refusal = (cause: string, advice = 'to go there directly, turn routing off in /proxy') =>
+  failure(`${cause}. This request was not sent to Anthropic; ${advice}`)
+
+/**
+ * The proxy model in a request Anthropic could only answer with "not found":
+ * any id not Claude's own (`claude-...`). Claude Code sends full ids, never `opus` or `sonnet`.
+ */
+function proxyModel(body: unknown) {
+  try {
+    const { model } = JSON.parse(String(body))
+    if (typeof model !== 'string') return undefined
+    const bare = model.replace(PROXY_ID, '')
+    return bare !== model || bare.includes('/') || !/^claude/i.test(bare) ? bare : undefined
+  } catch {
+    return undefined
+  }
+}
+
+// Whether any request of Claude Code's own reached this module: proof that nothing withholds them.
+let sawRequest = false
+
+/** Why routing cannot work in this session, whatever the switch says; undefined when nothing is known against it. */
+async function obstacle($: $): Promise<string | undefined> {
+  if (await isLaunched($)) return undefined
+  const { version } = await $.session.version().catch(() => ({ version: '' }))
+  if (release(version) < release(ROUTING_SINCE)) return `Claude Code ${version} is too old for routing, which needs ${ROUTING_SINCE} or newer. Update it with \`claude update\`.`
+  if (await read($, bypassed)) return 'Routing has no effect here: the model requests of this session do not reach this mod. An organization that manages Claude Code (managed settings, Team or Enterprise login) keeps them from personal mods; another mod that answers them first does too.'
+  return undefined
+}
+
+const MODEL_REQUEST = /^https:\/\/api\.anthropic\.com(\/v1\/messages(?:\/count_tokens)?(?:\?.*)?)$/
+
+/**
+ * With routing on, sends Claude Code's own model requests to the proxy when it
+ * serves their model. One it should get but cannot is refused, never passed on.
+ */
+export const route: Hook<'http.fetch'> = async ($, e, next) => {
+  if (next.origin.plugin === 'engine') sawRequest = true
+  const path = next.origin.plugin === 'engine' && MODEL_REQUEST.exec(e.url)?.[1]
+  if (!path) return next(e)
+  let at: string | undefined
+  let sessionId = ''
+  try {
+    const isOn = await isRouting($)
+    const model = proxyModel(e.init?.body)
+    // Asked only when the answer matters: no trouble in telling holds up any other request.
+    if ((isOn || model) && !(await ownProxy($))) {
+      if (!isOn) return refusal(`${model} is a proxy model and routing is off`, 'turn routing on in /proxy (or `/proxy routing on`), or pick a Claude model in /model')
+      at = await proxyServes($, JSON.parse(String(e.init?.body)).model)
+      sessionId = await $.session.id()
+    }
+  } catch (err) {
+    return refusal(messageOf(err))
+  }
+  if (!at) return next(e)
+  // The engine keeps credentials to Anthropic's own origin; send no placeholder.
+  const headers = Object.fromEntries(Object.entries(e.init?.headers ?? {}).filter(([, value]) => !value.includes('[redacted]')))
+  try {
+    return await next({ url: `${at}/mod${path}`, init: { ...e.init, compress: undefined, headers: {
+      ...headers,
+      'x-local-proxy-mod': '1',
+      // Withheld with the credentials, and the key to this session's account, stats and OpenAI cache.
+      'x-claude-code-session-id': sessionId,
+    } } })
+  } catch (err) {
+    if (next.signal.aborted) throw err
+    // Left to itself Claude Code would send it again, and the proxy may have acted on it already.
+    return failure(`the proxy at ${at} went away before it answered: ${messageOf(err)}. It may have received this request, so it was not sent again. Send your message again to retry`)
+  }
+}
+
+async function settingsPath($: $) {
+  const dir = await $.env.get('CLAUDE_CONFIG_DIR')
+  if (dir) return `${dir}/settings.json`
+  const { home } = await places($)
+  if (!home) throw new Error('could not find your Claude Code settings: no home folder')
+  return `${home}/.claude/settings.json`
+}
+
+/** Rewrites the person's settings whole or not at all: a temporary file takes their place in one step. */
+async function writeMenu($: $, catalog: readonly CatalogModel[]) {
+  const path = await settingsPath($)
+  try {
+    const stat = (await $.fs.exists(path)) ? await $.fs.stat(path, { resolve: true }) : undefined
+    if (stat && (stat.kind !== 'file' || !stat.realPath)) throw new Error('it is not a readable file')
+    // A linked settings.json (dotfiles) stays a link; its target is what changes.
+    const target = stat?.realPath ?? path
+    const version = async () => (await $.fs.exists(target)) ? (await $.fs.stat(target)).version : 0
+    const before = await version()
+    const text = before ? await $.fs.read(target) : '{}'
+    const next = menuSettings(text, catalog)
+    if (next === text) return
+    const draft = `${target}.local-proxy-${await $.session.id()}.tmp`
+    try {
+      // A file `$.fs` creates is its owner's alone (0600), so this never opens the settings to others.
+      await $.fs.write(draft, next)
+      // ponytail: a writer between this look and the rename loses its change; settings.json has no lock to take.
+      if ((await version()) !== before) throw new Error('it was changed meanwhile; try again')
+      await $.fs.rename(draft, target)
+    } catch (err) {
+      await $.fs.remove(draft).catch(() => {})
+      throw err
+    }
+  } catch (err) {
+    throw new Error(`${path} was not changed: ${messageOf(err)}`)
+  }
+}
+
+const fetchCatalog = async ($: $) => {
+  const r = await $.http.fetch(`${await base($)}/v1/models`, { method: 'GET', headers: { 'anthropic-version': '2023-06-01' }, timeoutMs: 5000 })
+  const models = r.ok ? JSON.parse(r.text).data as CatalogModel[] | undefined : undefined
+  if (!models?.length) throw new Error('the proxy lists no models')
+  return models
+}
+
+/** Re-reads the mod's `/model` rows; an unreadable file or catalog only leaves them unknown. */
+async function readMenu($: $) {
+  let value: ProxyMenu = { rows: 0, isStale: false }
+  try {
+    const text = await $.fs.read(await settingsPath($))
+    const rows = parseSettings(text).options.filter(isMenuRow).length
+    const catalog = rows ? await fetchCatalog($).catch(() => undefined) : undefined
+    value = { rows, isStale: !!catalog && menuSettings(text, catalog) !== text }
+  } catch { /* no settings yet, or none the mod can read: a press says why */ }
+  await update($, menu, () => value)
+}
+
+async function setMenu($: $, on: boolean) {
+  try {
+    await writeMenu($, on ? await fetchCatalog($) : [])
+    await update($, error, () => null)
+  } catch (err) {
+    await update($, error, () => messageOf(err))
+  }
+  await readMenu($)
+}
+
+async function askMenu($: $) {
+  try {
+    await ask($, {
+      kind: 'menu',
+      label: `Add ${(await fetchCatalog($)).length} proxy models to the /model menu`,
+      detail: `This adds one modelPicker row per model to ${await settingsPath($)}. Your other settings and rows and the built-in models stay. The rows need routing on; you can remove them here.`,
+    })
+  } catch (err) {
+    await update($, error, () => messageOf(err))
+  }
 }
 
 async function api<T>($: $, method: string, path: string, body?: unknown): Promise<T> {
-  const r = await $.http.fetch(`${await base()}${path}`, {
+  const at = await base($)
+  const r = await $.http.fetch(at + path, {
     method,
     ...(body === undefined ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
-  })
+  }).catch(err => { throw unanswered(err, `nothing answers at ${at}`) })
   const data = r.text ? JSON.parse(r.text) : null
   if (!r.ok) throw new Error(data?.error ?? `HTTP ${r.status}`)
   return data as T
@@ -196,6 +638,7 @@ function changed(key: string, value: unknown) {
  */
 async function refresh($: $, full = false) {
   try {
+    if (!(await isLaunched($))) await askRoute($, await base($), 'probe')
     const sid = await $.session.id()
     const selectedWindow = await read($, win)
     const statsPath = selectedWindow === 'session'
@@ -217,10 +660,10 @@ async function refresh($: $, full = false) {
     if (acc && changed('accounts', acc)) await update($, accounts, () => acc)
     if (mod && changed('models', mod)) await update($, models, () => mod)
     if (accountUsage && changed('usage', accountUsage)) await update($, usage, () => accountUsage)
-    await update($, error, () => null)
+    await note($, 'running')
   } catch (err) {
     if (changed('status', null)) await update($, status, () => null)
-    await update($, error, () => String(err))
+    if (!starting && !installing) await note($, stateOf(err), messageOf(err))
   }
   await statusLine($)
 }
@@ -244,6 +687,7 @@ let interactive = false
 
 // Published under id 'local-proxy' via `$.statusline.publish` for a status line mod to render.
 async function statusLine($: $) {
+  if (!origin || !((await isLaunched($)) || (await isRouting($)))) return
   const [u, modelId, effort, rl, acc, pinned, sid] = await Promise.all([
     $.session.usage(),
     $.session.model(),
@@ -255,7 +699,7 @@ async function statusLine($: $) {
   ])
   const sentEffort = await sentEffortFor($, sid, effort?.model ?? modelId ?? null)
   const usageRate = (kind: string) => u.rateLimits.find(r => r.kind === kind)?.percentUsed ?? null
-  const model = modelId?.replace(/^anthropic:/, '') ?? null
+  const model = modelId?.replace(PROXY_ID, '') ?? null
   const currentEffort = effort?.model === modelId ? { ...effort, upstream: sentEffort ?? effort.upstream } : null
   const provider = model?.split('/')[0]
   const alias = provider && (pinned[provider] ?? acc.find(a => a.provider === provider && a.is_default)?.alias)
@@ -300,7 +744,7 @@ async function stream($: $) {
   streaming = true
   try {
     let buf = ''
-    for await (const { text } of $.process.spawn({ argv: ['curl', '-sN', `${await base()}/admin/events`] })) {
+    for await (const { text } of $.process.spawn({ argv: ['curl', '-sN', `${await base($)}/admin/events`] })) {
       buf += text.replace(/\r/g, '')
       let i
       while ((i = buf.indexOf('\n\n')) >= 0) {
@@ -349,7 +793,11 @@ async function act($: $, method: string, path: string, body?: unknown) {
   await refresh($, true)
 }
 
-const ask = ($: $, p: ProxyPending) => update($, confirm, () => p)
+/** Asks for confirmation with Cancel in focus: a second Enter must not confirm. */
+async function ask($: $, p: ProxyPending) {
+  await update($, confirm, () => p)
+  await $.ui.focus({ requestId: PANE, key: 'confirm-no' }).catch(() => {})
+}
 
 /** The newest lines that fit in `rows` once each wraps at `columns`. */
 export function tailFit(lines: readonly string[], rows: number, columns: number): string[] {
@@ -386,12 +834,16 @@ export const register: Register = (on, options) => {
   on('engine.create', async ($, e, next) => next(e))
 
   on('session.start', async ($, e, next) => {
-    // Without a proxy connection the mod stays inert: no command, no row, no polling.
-    origin = await detect($)
-    if (!origin) return next(e)
+    interactive = e.isInteractive
+    launched = origin = undefined
+    await isLaunched($)
+    const isOn = await isRouting($).catch(() => false)
+    await update($, routing, () => isOn)
+    // Headless with no proxy in play: nothing to offer, so no command either.
+    if (!origin && !isOn && !interactive) return next(e)
     originalContextWindow = await $.env.get('CLAUDE_CODE_MAX_CONTEXT_TOKENS')
     contextWindowApplied = false
-    await syncContextWindow($)
+    if (origin) await syncContextWindow($)
     await $.command.register({
       name: 'proxy',
       description: 'local-proxy: no args opens the panel; otherwise runs the CLI (e.g. /proxy account)',
@@ -399,16 +851,23 @@ export const register: Register = (on, options) => {
     })
     // `-p` and SDK runs draw nothing (no panel, no status row): polling the
     // proxy there only delays their exit (e2e/claude-mod.test.ts pins this).
-    interactive = e.isInteractive
     if (interactive) {
       // Background work: a failure (proxy gone, module reloading) waits for the next tick.
-      const quietTick = () => void tick($).catch(() => {})
+      // Until something locates the proxy there is nothing to poll.
+      const quietTick = () => { if (origin) void tick($).catch(() => {}) }
       quietTick()
       $.clock.every(5000, quietTick)
+      if (!origin && isOn) void connect($).then(() => syncContextWindow($)).then(quietTick).catch(() => {})
+    } else if (!origin && isOn) {
+      // The first request follows at once and would wait anyway. A failure is
+      // told by the panel and by each refused request.
+      await connect($).then(() => syncContextWindow($)).catch(() => {})
     }
 
     return next(e)
   })
+
+  on('http.fetch', route).catch(($, e, next) => next.called ? next(e) : refusal('the routing hook failed'))
 
   on('turn.complete', async ($, e, next) => {
     if (origin && interactive) await statusLine($)
@@ -416,8 +875,8 @@ export const register: Register = (on, options) => {
   })
 
   on('prompt.submit', async ($, e, next) => {
-    if (origin) {
-      await syncContextWindow($)
+    if (origin) await syncContextWindow($)
+    if (origin || interactive) {
       hadFocus = false
       await $.ui.close({ id: PANE })
     }
@@ -446,7 +905,10 @@ export const register: Register = (on, options) => {
         : null)
       await statusLine($)
     }
-    return yield* next(e)
+    const result = yield* next(e)
+    // Answered by a model, so a request went out: this module saw it, or never will.
+    if (result?.usage && changed('bypassed', !sawRequest)) await update($, bypassed, () => !sawRequest)
+    return result
   })
 
   on('command.run', { command: 'proxy' }, async ($, e) => {
@@ -454,7 +916,14 @@ export const register: Register = (on, options) => {
     const args = e.args.trim().split(/\s+/).filter(Boolean)
     if (args.length === 0) {
       try {
+        // The config may have moved it since; a launched session's stays put.
+        if (!(await isLaunched($))) origin = undefined
+        const isOn = await isRouting($)
+        await update($, routing, () => isOn)
         await refresh($, true)
+        if (!(await isLaunched($))) await readMenu($)
+        // Nothing to list without a proxy: open where it can be started.
+        if (!(await read($, status))) await update($, tab, () => 'Status')
         // Focused, so digits and Enter go to the panel, not the prompt; Esc closes it.
         hadFocus = false
         await $.ui.open({
@@ -486,6 +955,11 @@ export const register: Register = (on, options) => {
         })
         return { text: `Changing session ${field} to ${argument}.` }
       }
+      if (args[0] === 'routing') {
+        if (args.length > 2 || (args[1] && args[1] !== 'on' && args[1] !== 'off')) return { text: 'Usage: /proxy routing [on|off].' }
+        if (args[1]) await setRouting($, args[1] === 'on')
+        return { text: [`Routing is ${(await isRouting($)) ? 'on' : 'off'}.`, await obstacle($)].filter(Boolean).join(' ') }
+      }
       if (args[0] === 'default' && (args[1] === 'model' || args[1] === 'effort') && args.length <= 3) {
         const field = args[1]
         if (!args[2]) {
@@ -497,11 +971,12 @@ export const register: Register = (on, options) => {
         return { text: result.message }
       }
       if (args[0] === 'model' || args[0] === 'effort' || args[0] === 'default') return { text: 'Usage: /proxy model|effort [value|clear], or /proxy default model|effort [value|clear].' }
-      const { exitCode, stdout, stderr } = await $.process.run(['local-proxy', ...args], { timeoutMs: 60_000 })
+      // `launch` read the config from the directory it was run in; the CLI must edit that same one.
+      const { exitCode, stdout, stderr } = await cli($, args, 60_000, (await isLaunched($)) ? await $.session.root() : undefined)
       const out = [stdout.trimEnd(), stderr.trimEnd()].filter(Boolean).join('\n')
       return { text: exitCode === 0 ? out || '(no output)' : `${out}\n(exit ${exitCode})` }
     } catch (err) {
-      return { text: `local-proxy failed to run: ${String(err)}` }
+      return { text: `local-proxy failed to run: ${messageOf(err)}` }
     }
   })
 
@@ -522,7 +997,8 @@ export const register: Register = (on, options) => {
       void $.ui.close({ id: PANE }).catch(() => {})
     }
     const { Box, Text, Button, Input } = $.ui.resolve(e) as Elements['terminal']
-    const [current, st, err, pending] = await Promise.all([read($, tab), read($, status), read($, error), read($, confirm)])
+    const [current, latest, err, pending, isOn, state, inMenu] = await Promise.all([read($, tab), read($, status), read($, error), read($, confirm), read($, routing), read($, proxyState), read($, menu)])
+    const st = state === 'running' ? latest : null
     const rows = Math.max(3, e.props.scroll.bodyRows - 6)
 
     // Match Claude Code's compact tab strip and highlighted active tab.
@@ -543,6 +1019,22 @@ export const register: Register = (on, options) => {
         ))}
       </Box>
     )
+    const blocked = await obstacle($)
+    const routingRow = (await isLaunched($))
+      ? <Text dimColor>This session was launched through the proxy.</Text>
+      : (
+        <Box flexDirection="column">
+          <Button key="routing" label={`Routing: ${isOn ? 'on' : 'off'}`} onPress={() => setRouting($, !isOn)} />
+          {blocked && <Text color="warning">{blocked}</Text>}
+          <Text dimColor>{isOn ? 'Models the proxy serves go through it, in every session.' : 'Turn on to use the proxy models from a plain `claude`.'}</Text>
+          <Box flexDirection="row" gap={1}>
+            <Button key="menu" label={`Proxy models in /model: ${inMenu.rows || 'off'}`} onPress={() => inMenu.rows ? setMenu($, false) : askMenu($)} />
+            {inMenu.rows > 0 && <Button key="menu-update" label="Update list" plain onPress={() => setMenu($, true)} />}
+          </Box>
+          {inMenu.isStale && <Text color="warning">The proxy catalog changed since the /model list was written.</Text>}
+          {inMenu.rows > 0 && !isOn && <Text color="warning">Those models need routing on.</Text>}
+        </Box>
+      )
     const kv = (k: string, v: unknown) => (
       <Box key={`kv-${k}`} flexDirection="row">
         <Box width={KEY_COLS}>
@@ -579,6 +1071,7 @@ export const register: Register = (on, options) => {
       body = (
         <Box flexDirection="column" gap={0}>
           <Text bold>{pending.label}?</Text>
+          {pending.kind !== 'call' && <Text>{pending.detail}</Text>}
           <Box flexDirection="row" gap={2}>
             <Button
               key="confirm-yes"
@@ -586,7 +1079,12 @@ export const register: Register = (on, options) => {
               variant="primary"
               onPress={async () => {
                 await update($, confirm, () => null)
-                await act($, pending.method, pending.path, pending.body)
+                if (pending.kind === 'menu') await setMenu($, true)
+                else if (pending.kind === 'install') {
+                  await install($)
+                  if (origin) await tick($)
+                }
+                else await act($, pending.method, pending.path, pending.body)
                 await $.ui.invalidate('ui.render')
               }}
             />
@@ -598,37 +1096,42 @@ export const register: Register = (on, options) => {
       const [acc, pinned, modelId, effort] = await Promise.all([read($, accounts), read($, pins), $.session.model(), read($, sessionEffort)])
       const active = Object.entries(pinned).map(([p, a]) => `${p}/${a} (pinned)`)
       const defaults = acc.filter(a => a.is_default && !pinned[a.provider]).map(a => `${a.provider}/${a.alias}`)
+      // A `-p` or SDK run has no person at the prompt: it only says how.
+      const canInstall = state === 'absent' && interactive && (await installer($))
       body = st ? (
         <Box flexDirection="column">
           <Button key="refresh" label="Refresh" plain autoFocus onPress={() => tick($)} />
           {kv('Proxy', <Text color="success">● running</Text>)}
           {kv('Version', st.version)}
-          {kv('Address', `127.0.0.1:${st.port}`)}
+          {kv('Address', origin ? new URL(origin).host : `127.0.0.1:${st.port}`)}
           {kv('PID', st.pid)}
-          {kv('Session model', modelId?.replace(/^anthropic:/, '') ?? '(Claude Code default)')}
+          {kv('Session model', modelId?.replace(PROXY_ID, '') ?? '(Claude Code default)')}
           {kv('Session effort', effort?.model === modelId ? effortText(effort) : '(unknown until the next request)')}
           {kv('Proxy default model', st.model ?? '(first available)')}
           {kv('Proxy default effort', st.effort ?? '(client decides)')}
           {kv('Accounts', [...active, ...defaults].join(', ') || '(none)')}
+          {routingRow}
         </Box>
       ) : (
         <Box flexDirection="column" gap={0}>
           <Text>
-            <Text color="error">● down</Text> <Text dimColor>{err ?? ''}</Text>
+            <Text color={state === 'starting' || state === 'installing' ? 'warning' : 'error'}>● {STATES[state]}</Text> <Text dimColor>{err ?? ''}</Text>
           </Text>
-          <Button
-            key="start"
-            label="Start proxy"
-            variant="primary"
-            onPress={async () => {
-              const r = await $.process.run(['local-proxy', 'serve', '--background'], { timeoutMs: 30_000 }).catch(x => ({
-                exitCode: 1,
-                stderr: String(x),
-              }))
-              if (r.exitCode !== 0) await update($, error, () => r.stderr.trim() || `exit ${r.exitCode}`)
-              await tick($)
-            }}
-          />
+          {state === 'absent' && (canInstall
+            ? <Button key="install" label="Install proxy" variant="primary" onPress={() => askInstall($)} />
+            : <Text>{interactive ? 'No binary is published for this machine. Install it with `cargo install local-proxy`' : 'Install it from a `claude` opened in a terminal, or by hand'}: https://github.com/{REPO}#install</Text>)}
+          {(state === 'stopped' || state === 'error') && (
+            <Button
+              key="start"
+              label="Start proxy"
+              variant="primary"
+              onPress={async () => {
+                await connect($).catch(() => {})
+                if (origin) await tick($)
+              }}
+            />
+          )}
+          {routingRow}
         </Box>
       )
     } else if (current === 'Accounts') {
@@ -793,7 +1296,7 @@ export const register: Register = (on, options) => {
       const modelChoices = ['(Claude Code default)', ...mods]
       body = (
         <Box flexDirection="column" gap={0}>
-          <Button key="session-model" label={`Session model: ${modelId?.replace(/^anthropic:/, '') ?? '(Claude Code default)'}`} autoFocus onPress={async () => {
+          <Button key="session-model" label={`Session model: ${modelId?.replace(PROXY_ID, '') ?? '(Claude Code default)'}`} autoFocus onPress={async () => {
             const selected = await choose($, 'Choose a model', modelChoices)
             if (selected) await selectSession($, 'model', selected === '(Claude Code default)' ? 'default' : selected)
             await $.ui.invalidate('ui.render')
@@ -806,12 +1309,12 @@ export const register: Register = (on, options) => {
           <Text dimColor>Proxy defaults apply to new sessions when the client omits a value.</Text>
           <Button key="model" label={`Proxy default model: ${st?.model ?? '(first available)'}`} onPress={async () => {
             const selected = await choose($, 'Choose proxy default model', ['(clear)', ...mods])
-            if (selected === '(clear)') await ask($, { label: 'Clear proxy default model', method: 'PUT', path: '/admin/model', body: { model: null } })
+            if (selected === '(clear)') await ask($, { kind: 'call', label: 'Clear proxy default model', method: 'PUT', path: '/admin/model', body: { model: null } })
             else if (selected) await act($, 'PUT', '/admin/model', { model: selected })
           }} />
           <Button key="effort" label={`Proxy default effort: ${st?.effort ?? '(client decides)'}`} onPress={async () => {
             const selected = await choose($, 'Choose proxy default effort', ['(clear)', ...EFFORTS])
-            if (selected === '(clear)') await ask($, { label: 'Clear proxy default effort', method: 'PUT', path: '/admin/effort', body: { effort: null } })
+            if (selected === '(clear)') await ask($, { kind: 'call', label: 'Clear proxy default effort', method: 'PUT', path: '/admin/effort', body: { effort: null } })
             else if (selected) await act($, 'PUT', '/admin/effort', { effort: selected })
           }} />
           <Button key="default" label={`Default account: ${def ? `${def.provider}/${def.alias}` : '(none)'}`} onPress={async () => {
@@ -833,6 +1336,7 @@ export const register: Register = (on, options) => {
                   autoFocus
                   onPress={() =>
                     ask($, {
+                      kind: 'call',
                       label: `Disconnect ${a.provider}/${a.alias}`,
                       method: 'DELETE',
                       path: `/admin/accounts/${encodeURIComponent(a.provider)}/${encodeURIComponent(a.alias)}`,

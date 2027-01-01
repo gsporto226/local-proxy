@@ -175,6 +175,30 @@ fn open_log() -> io::Result<std::fs::File> {
         .open(path)
 }
 
+/// Keep the caller's output pipes out of the processes spawned from here on:
+/// Windows hands every inheritable handle to a child, and a caller reading our
+/// output to its end would wait for as long as the background proxy lives.
+#[cfg(windows)]
+fn release_stdio() {
+    use filedescriptor::{FileDescriptor, StdioDescriptor};
+    use std::os::windows::io::AsHandle;
+    for (stream, own) in [
+        (
+            StdioDescriptor::Stdout,
+            io::stdout().as_handle().try_clone_to_owned(),
+        ),
+        (
+            StdioDescriptor::Stderr,
+            io::stderr().as_handle().try_clone_to_owned(),
+        ),
+    ] {
+        // The clone is not inheritable; the original closes as it is dropped.
+        if let Ok(own) = own {
+            let _ = FileDescriptor::redirect_stdio(&own, stream);
+        }
+    }
+}
+
 /// Spawn this same binary detached (background) with the given args.
 ///
 /// Stdout goes nowhere (the child's tracing writes the log file itself);
@@ -204,13 +228,71 @@ pub fn spawn_background(args: &[String]) -> io::Result<std::process::Child> {
     }
     #[cfg(not(windows))]
     {
+        use std::os::unix::process::CommandExt;
         let mut cmd = Command::new(exe);
+        // Its own process group: closing the terminal hangs up the foreground one.
+        cmd.process_group(0);
         cmd.args(args)
             .stdout(Stdio::null())
             .stderr(Stdio::from(err))
             .stdin(Stdio::null());
         cmd.spawn()
     }
+}
+
+/// Start the shared proxy with the given args and return once it answers at
+/// host:port, or do nothing if one already does.
+///
+/// A lock file makes simultaneous starts wait for the first, so they converge
+/// on one proxy instead of racing for the port, the CA and the account store.
+#[allow(clippy::result_large_err)]
+fn start_shared_proxy(host: &str, port: u16, args: &[String]) -> Result<String, CliError> {
+    std::fs::create_dir_all(paths::config_dir())?;
+    let lock = std::fs::File::create(paths::config_dir().join("start.lock"))?;
+    lock.lock()?;
+    if is_serving(host, port) {
+        return Ok(format!("already running at http://{host}:{port}"));
+    }
+    #[cfg(windows)]
+    release_stdio();
+    let mut child = spawn_background(args)?;
+    wait_until_serving(&mut child, host, port)?;
+    Ok(format!(
+        "started in background (pid {}), log: {}",
+        child.id(),
+        log_file().display()
+    ))
+}
+
+/// How long a proxy may take to come up: discovering models may use the network.
+const START_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Wait until the spawned proxy accepts connections at host:port; if it exits
+/// first or takes too long it is killed and the log is pointed at.
+#[allow(clippy::result_large_err)]
+fn wait_until_serving(
+    child: &mut std::process::Child,
+    host: &str,
+    port: u16,
+) -> Result<(), CliError> {
+    let deadline = std::time::Instant::now() + START_TIMEOUT;
+    while std::time::Instant::now() < deadline {
+        if is_serving(host, port) {
+            return Ok(());
+        }
+        if child.try_wait()?.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(CliError::Tool {
+        message: format!(
+            "proxy did not come up on http://{host}:{port}; check the log at {}",
+            log_file().display()
+        ),
+    })
 }
 
 /// Reserve an OS-assigned (ephemeral) available port for `host`.
@@ -223,7 +305,7 @@ pub fn spawn_background(args: &[String]) -> io::Result<std::process::Child> {
 ///
 /// Returns an error if the host cannot be bound to an ephemeral port.
 pub fn pick_ephemeral_port(host: &str) -> io::Result<u16> {
-    let listener = TcpListener::bind(format!("{host}:0"))?;
+    let listener = TcpListener::bind(format!("{}:0", url_host(host)))?;
     let port = listener.local_addr()?.port();
     Ok(port)
 }
@@ -272,12 +354,21 @@ pub fn spawn_launch_proxy(args: &[String]) -> io::Result<std::process::Child> {
 fn load_config(ports: &Ports, config_path: &Path) -> Result<Config, CliError> {
     if config_path == paths::global_config_path() && !config_path.exists() {
         ports.config.create_default(config_path)?;
-        println!(
+        // stderr: `status --json` owns stdout.
+        eprintln!(
             "criado config default em {} — edite e rode de novo",
             config_path.display()
         );
     }
     Ok(runtime::effective_config(ports, config_path)?)
+}
+
+/// The port `serve` binds without `--port`: `LOCAL_PROXY_PORT`, else the config.
+fn configured_port(config: &Config) -> u16 {
+    std::env::var("LOCAL_PROXY_PORT")
+        .ok()
+        .and_then(|port| port.parse().ok())
+        .unwrap_or(config.server.port)
 }
 
 // ---------------------------------------------------------------------------
@@ -304,6 +395,10 @@ pub async fn serve(
     enforce_active_model: bool,
 ) -> miette::Result<()> {
     if background {
+        let config = load_config(&ports, &config_path)?;
+        let host = host_flag.as_deref().unwrap_or(&config.server.host);
+        let dial = dial_host(host);
+        let port = port_flag.unwrap_or_else(|| configured_port(&config));
         let mut args = vec![
             "serve".to_string(),
             "--config".to_string(),
@@ -327,12 +422,7 @@ pub async fn serve(
             args.push("--model".to_string());
             args.push(m);
         }
-        let child = spawn_background(&args).map_err(CliError::from)?;
-        println!(
-            "started in background (pid {}), log: {}",
-            child.id(),
-            log_file().display()
-        );
+        println!("{}", start_shared_proxy(&dial, port, &args)?);
         return Ok(());
     }
 
@@ -368,10 +458,8 @@ pub async fn serve(
     }
 
     let host = host_flag.unwrap_or_else(|| state.config.server.host.clone());
-    let port = port_flag
-        .or_else(|| std::env::var("LOCAL_PROXY_PORT").ok()?.parse().ok())
-        .unwrap_or(state.config.server.port);
-    let addr = format!("{host}:{port}");
+    let port = port_flag.unwrap_or_else(|| configured_port(&state.config));
+    let addr = format!("{}:{port}", url_host(&host));
 
     let app_state = AppState::new(state, ports);
     app_state.set_port(port);
@@ -445,7 +533,7 @@ pub fn launch_environment(
     port: u16,
     model: Option<&str>,
 ) -> Vec<(String, String)> {
-    let base = format!("http://{}:{}", config.server.host, port);
+    let base = format!("http://{}:{port}", dial_host(&config.server.host));
     let auth = config
         .server
         .api_keys
@@ -487,7 +575,7 @@ fn masks_model(model: Option<&str>) -> bool {
 /// `HTTPS_PROXY` that terminates `api.anthropic.com` with its local CA, so
 /// `ANTHROPIC_BASE_URL` stays unset and Code Mode stays available.
 fn forward_launch_env(config: &Config, port: u16, model: Option<&str>) -> Vec<(String, String)> {
-    let proxy = format!("http://{}:{}", config.server.host, port);
+    let proxy = format!("http://{}:{port}", dial_host(&config.server.host));
     let mut env = vec![
         ("LOCAL_PROXY_PORT".to_string(), port.to_string()),
         ("HTTPS_PROXY".to_string(), proxy),
@@ -529,7 +617,7 @@ fn tool_launch_env(
     model: Option<&str>,
     tool: &str,
 ) -> (Vec<(String, String)>, Option<String>) {
-    let base = format!("http://{}:{}", config.server.host, port);
+    let base = format!("http://{}:{port}", dial_host(&config.server.host));
     let mut env = launch_environment(config, port, model);
     // Cursor has no `--model` flag of its own; pinning the proxy's active model
     // happens through `local-proxy model <provider>/<model>` instead.
@@ -580,24 +668,7 @@ fn start_ephemeral_proxy(
     let mut child = spawn_launch_proxy(&args).map_err(CliError::from)?;
     println!("proxy started in background (pid {})", child.id());
 
-    let mut up = false;
-    for _ in 0..50 {
-        if is_serving(host, port) {
-            up = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    if !up {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(CliError::Tool {
-            message: format!(
-                "proxy did not come up on http://{host}:{port}; check the log at {}",
-                log_file().display()
-            ),
-        });
-    }
+    wait_until_serving(&mut child, host, port)?;
     Ok(child)
 }
 
@@ -631,7 +702,7 @@ fn model_picker(models: &serde_json::Value, code_mode: bool) -> Option<serde_jso
 /// leaves Claude Code's built-in `/model` lineup in place.
 fn fetch_model_picker(host: &str, port: u16, code_mode: bool) -> Option<serde_json::Value> {
     use std::io::{Read, Write};
-    let mut stream = TcpStream::connect((host, port)).ok()?;
+    let mut stream = TcpStream::connect(format!("{host}:{port}")).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
     write!(
         stream,
@@ -665,13 +736,13 @@ pub fn launch(
     let config = load_config(ports, &config_path)?;
     // Forward mode (the default) only applies to Claude Code.
     let forward = forward && tool_command_name(tool) == "claude";
-    let host = config.server.host.clone();
+    let host = dial_host(&config.server.host);
     let tool_cmd = tool_command_name(tool);
 
     // Always spin up a dedicated proxy instance on a random available port so
     // its lifetime can be tied to the launched tool, leaving any pre-existing
     // background proxy (and the shared pid file) untouched.
-    let port = pick_ephemeral_port(&host).map_err(CliError::from)?;
+    let port = pick_ephemeral_port(&config.server.host).map_err(CliError::from)?;
 
     let proxy = if dry_run {
         None
@@ -833,20 +904,60 @@ pub fn setup_claude(uninstall: bool) -> miette::Result<()> {
 // status / stop / logs / models
 // ---------------------------------------------------------------------------
 
-/// Print whether the proxy is currently running.
+/// `host` as a URL or `host:port` takes it: an IPv6 address in brackets.
+fn url_host(host: &str) -> String {
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    }
+}
+
+/// The address a local client dials for a proxy bound to `host`: a wildcard
+/// bind is not one.
+fn dial_host(host: &str) -> String {
+    match host {
+        "0.0.0.0" => "127.0.0.1".to_string(),
+        "::" | "[::]" => "[::1]".to_string(),
+        host => url_host(host),
+    }
+}
+
+/// Where a local client reaches the configured proxy, and whether something
+/// answers there.
+fn configured_address(config: &Config) -> (String, bool) {
+    let host = dial_host(&config.server.host);
+    let port = configured_port(config);
+    (format!("http://{host}:{port}"), is_serving(&host, port))
+}
+
+/// The `status --json` report: where a local client reaches the proxy, whether
+/// something answers there, and this binary's version and mod contract.
+fn status_json(config: &Config) -> serde_json::Value {
+    let (address, running) = configured_address(config);
+    serde_json::json!({
+        "state": if running { "running" } else { "stopped" },
+        "address": address,
+        "version": crate::VERSION,
+        "api": crate::MOD_API,
+    })
+}
+
+/// Print whether the proxy is currently running, as text or as JSON.
 ///
 /// # Errors
 ///
 /// Returns an error if the config cannot be loaded.
 #[allow(clippy::needless_pass_by_value)]
-pub fn status(ports: &Ports, config_path: PathBuf) -> miette::Result<()> {
+pub fn status(ports: &Ports, config_path: PathBuf, json: bool) -> miette::Result<()> {
     let config = load_config(ports, &config_path)?;
-    let running = is_serving(&config.server.host, config.server.port);
+    if json {
+        println!("{}", status_json(&config));
+        return Ok(());
+    }
+    let (address, running) = configured_address(&config);
     match read_pid() {
-        Some(pid) if running => println!(
-            "running (pid {pid}) at http://{}:{}",
-            config.server.host, config.server.port
-        ),
+        Some(pid) if running => println!("running (pid {pid}) at {address}"),
         Some(pid) => println!("pid file says {pid}, but not reachable"),
         None if running => println!("reachable but no pid file"),
         None => println!("not running"),
@@ -868,7 +979,7 @@ pub fn stop(ports: &Ports, config_path: PathBuf) -> miette::Result<()> {
         println!("stopped (pid {pid})");
     } else {
         let config = load_config(ports, &config_path)?;
-        if is_serving(&config.server.host, config.server.port) {
+        if configured_address(&config).1 {
             println!("proxy is reachable but no pid file was found; not stopped");
         } else {
             println!("not running");
@@ -2136,6 +2247,47 @@ mod tests {
         assert!(!is_newer("v1.2.3", "v1.2.3"));
         assert!(!is_newer("v1.2.2", "v1.2.3"));
         assert!(!is_newer("garbage", "v1.2.3"));
+    }
+
+    #[test]
+    fn status_json_reports_the_configured_address_and_state() {
+        let _guard = crate::TEST_STATE_LOCK.lock().unwrap();
+        std::env::remove_var("LOCAL_PROXY_PORT");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut config = Config::default();
+        config.server.host = "0.0.0.0".to_string();
+        config.server.port = port;
+        let report = status_json(&config);
+        assert_eq!(report["state"], "running");
+        assert_eq!(report["address"], format!("http://127.0.0.1:{port}"));
+        assert_eq!(report["version"], crate::VERSION);
+        assert_eq!(report["api"], crate::MOD_API);
+
+        drop(listener);
+        assert_eq!(status_json(&config)["state"], "stopped");
+    }
+
+    #[test]
+    fn ipv6_hosts_are_bracketed_wherever_an_address_is_built() {
+        for (host, bind, dial) in [
+            ("::1", "[::1]", "[::1]"),
+            ("[::1]", "[::1]", "[::1]"),
+            ("::", "[::]", "[::1]"),
+            ("0.0.0.0", "0.0.0.0", "127.0.0.1"),
+            ("localhost", "localhost", "localhost"),
+        ] {
+            assert_eq!(
+                (url_host(host), dial_host(host)),
+                (bind.into(), dial.into())
+            );
+        }
+        let mut config = Config::default();
+        config.server.host = "::1".to_string();
+        assert!(launch_environment(&config, 1, None)
+            .contains(&("ANTHROPIC_BASE_URL".into(), "http://[::1]:1".into())));
+        assert!(forward_launch_env(&config, 1, None)
+            .contains(&("HTTPS_PROXY".into(), "http://[::1]:1".into())));
     }
 
     #[test]

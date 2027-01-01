@@ -29,6 +29,7 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/providers", get(providers))
         .route("/admin/models", get(models))
         .route("/admin/model-context", get(model_context))
+        .route("/admin/route", get(route))
         .route("/admin/stats", get(stats))
         .route("/admin/rate-limits", get(rate_limits))
         .route("/admin/account-usage", get(account_usage))
@@ -48,7 +49,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// Reject any peer that is not loopback (or unknown) with `403`.
-async fn loopback_only(req: Request, next: Next) -> Response {
+pub(super) async fn loopback_only(req: Request, next: Next) -> Response {
     let loopback = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -56,11 +57,11 @@ async fn loopback_only(req: Request, next: Next) -> Response {
     if loopback {
         next.run(req).await
     } else {
-        error(StatusCode::FORBIDDEN, "admin API is loopback-only")
+        error(StatusCode::FORBIDDEN, "loopback-only endpoint")
     }
 }
 
-fn error(status: StatusCode, message: impl std::fmt::Display) -> Response {
+pub(super) fn error(status: StatusCode, message: impl std::fmt::Display) -> Response {
     (status, Json(json!({ "error": message.to_string() }))).into_response()
 }
 
@@ -81,7 +82,8 @@ fn message(msg: String) -> Json<Value> {
 
 async fn status(State(app): State<AppState>) -> Json<Value> {
     let mut out = commands::config_json(&app).await;
-    out["version"] = json!(env!("CARGO_PKG_VERSION"));
+    out["version"] = json!(crate::VERSION);
+    out["api"] = json!(crate::MOD_API);
     out["port"] = json!(app.port());
     out["pid"] = json!(std::process::id());
     Json(out)
@@ -143,6 +145,15 @@ async fn model_context(
         "model": model,
         "context_window": provider.context_windows.get(&model)
     })))
+}
+
+/// Whether the mod must send a request for this model here (`proxy: true`) or
+/// leave it on its way to Anthropic. The version and contract number let the mod
+/// turn down a proxy it does not match without asking again.
+async fn route(State(app): State<AppState>, Query(query): Query<ModelContextQuery>) -> Json<Value> {
+    let state = app.snapshot().await;
+    let proxy = crate::application::proxy::serves_model(&state, &query.model);
+    Json(json!({ "proxy": proxy, "version": crate::VERSION, "api": crate::MOD_API }))
 }
 
 #[derive(Deserialize)]

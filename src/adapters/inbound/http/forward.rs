@@ -15,9 +15,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
+use axum::http::uri::Authority;
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
+use axum::routing::post;
 use axum::Router;
 use hyper_util::rt::TokioIo;
 use rcgen::{
@@ -38,6 +41,10 @@ pub const INTERCEPTED_HOST: &str = "api.anthropic.com";
 
 /// Paths on [`INTERCEPTED_HOST`] answered by the proxy's own router.
 const LOCAL_PATHS: [&str; 2] = ["/v1/messages", "/v1/messages/count_tokens"];
+
+/// The Messages API's own request limit, for what Claude Code would have sent
+/// there; axum's default, kept on the other routes, is 2 MB.
+const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 /// Hop-by-hop headers, never forwarded on passthrough.
 const HOP_BY_HOP: [&str; 7] = [
@@ -215,7 +222,7 @@ async fn intercept(
     app: AppState,
 ) -> Result<(), BoxError> {
     let tls = acceptor.accept(io).await?;
-    let router = super::app(app.clone());
+    let router = super::app(app.clone()).layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
     let service = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
         let (router, app) = (router.clone(), app.clone());
         async move { Ok::<_, Infallible>(route(router, app, req.map(Body::new)).await) }
@@ -226,14 +233,61 @@ async fn intercept(
     Ok(())
 }
 
-async fn route(router: Router, app: AppState, mut req: Request) -> Response {
-    if !LOCAL_PATHS.contains(&req.uri().path()) {
-        return passthrough(req).await;
+/// Header the Claude Code mod sends on [`mod_entry`]. A web page cannot send
+/// it cross-origin: it needs a CORS preflight, which the proxy never grants.
+const MOD_HEADER: &str = "x-local-proxy-mod";
+
+/// The Claude Code mod's entry, `/mod/v1/messages*`: the mod cannot hold a
+/// proxy key, so a loopback peer presenting [`MOD_HEADER`] is given the
+/// proxy's own, as in forward mode.
+pub(super) fn mod_entry(app: AppState) -> Router<AppState> {
+    Router::new()
+        .route("/mod/v1/messages", post(super::proxy::messages))
+        .route(
+            "/mod/v1/messages/count_tokens",
+            post(super::proxy::count_tokens),
+        )
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(app, mod_only))
+        .layer(middleware::from_fn(super::admin::loopback_only))
+}
+
+/// Whether the request was addressed to this machine by a loopback name. A
+/// page whose domain was rebound to 127.0.0.1 is same-origin and may set any
+/// header, but its `Host` still names that domain.
+fn has_loopback_host(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<Authority>().ok())
+        .is_some_and(|a| matches!(a.host(), "127.0.0.1" | "localhost" | "[::1]"))
+}
+
+/// Whether a reverse proxy says it passed the request on: its peer is loopback,
+/// its client may be anyone.
+fn is_relayed(headers: &HeaderMap) -> bool {
+    headers.keys().any(|name| {
+        let name = name.as_str();
+        name == "forwarded" || name == "x-real-ip" || name.starts_with("x-forwarded-")
+    })
+}
+
+async fn mod_only(State(app): State<AppState>, mut req: Request, next: Next) -> Response {
+    let headers = req.headers();
+    if !headers.contains_key(MOD_HEADER) || !has_loopback_host(headers) || is_relayed(headers) {
+        return super::admin::error(
+            StatusCode::FORBIDDEN,
+            "only for the Claude Code mod on this machine",
+        );
     }
-    // The client carries its claude.ai credentials, not a proxy key: swap them
-    // for the proxy's own key so `server.api_keys` still authorizes the call
-    // and the subscription token never leaves for another provider.
-    let headers = req.headers_mut();
+    swap_credentials(&app, req.headers_mut()).await;
+    next.run(req).await
+}
+
+/// Replace the client's own credentials (claude.ai's, not a proxy key) with
+/// the proxy's key, so `server.api_keys` still authorizes the call and the
+/// subscription token never leaves for another provider.
+async fn swap_credentials(app: &AppState, headers: &mut HeaderMap) {
     headers.remove(header::AUTHORIZATION);
     headers.remove("x-api-key");
     let snapshot = app.snapshot().await;
@@ -242,6 +296,13 @@ async fn route(router: Router, app: AppState, mut req: Request) -> Response {
             headers.insert("x-api-key", value);
         }
     }
+}
+
+async fn route(router: Router, app: AppState, mut req: Request) -> Response {
+    if !LOCAL_PATHS.contains(&req.uri().path()) {
+        return passthrough(req).await;
+    }
+    swap_credentials(&app, req.headers_mut()).await;
     match router.oneshot(req).await {
         Ok(response) => response,
         Err(never) => match never {},

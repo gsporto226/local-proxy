@@ -30,9 +30,15 @@ cargo test --all-features
 # na pasta e2e/
 cargo build --manifest-path ../Cargo.toml
 bun install
-bun test mock.test.ts forward.test.ts cache.test.ts
+bun test mock.test.ts forward.test.ts cache.test.ts install.test.ts background.test.ts
 ```
 O e2e usa o binário debug; o `cargo build` acima garante que ele existe.
+
+Ao mexer no mod, rode também (precisa do `claude` no PATH; não sai da máquina):
+```powershell
+claude plugin test claude-mod    # na raiz
+bun test routing-mod.test.ts menu-mod.test.ts claude-mod.test.ts context-mod.test.ts selection-mod.test.ts    # em e2e/
+```
 
 ### 5. cargo-audit
 `cargo-audit` (job `cargo-audit`) exige rede e instalação do
@@ -56,9 +62,44 @@ Do 2º turno em diante, as linhas `request usage` devem ter `cache_read=Some(N)`
 com N > 0 e nenhum `StablePrefixChanged` nem `thread_fingerprint_mismatch`.
 Atalho automatizado (API real, gasta cota): `cd e2e; bun run test:cache`.
 Ele cobre um modelo Claude e um ChatGPT (via id do Code Mode); troque a lista
-com `LOCAL_PROXY_LIVE_MODELS` (separada por vírgula).
+com `LOCAL_PROXY_LIVE_MODELS` (separada por vírgula). Cada modelo roda pelos
+dois caminhos, `forward` (`launch`) e `mod` (um `claude` comum com o roteamento
+ligado, num config temporário); `LOCAL_PROXY_LIVE_VIA=mod` roda só um. O
+`routing-mod.test.ts` roda o caminho `mod` desse mesmo arquivo contra o mock.
 Se falhar, não lance a versão. O `e2e/cache.test.ts` (no CI) cobre a forma
 conhecida da requisição; a sessão real cobre o que mudou no cliente.
+
+### 7. Versão do proxy fixada no mod
+`REQUIRED_PROXY`, em `claude-mod/hooks/register.tsx`, é a versão mínima que o
+mod aceita e também a tag que o botão "Install proxy" baixa (`v` + versão).
+
+- Aumente-a quando o mod passar a depender de algo que só existe num proxy mais
+  novo, ou quando o release fixado tiver um defeito que quem instala não deve
+  receber. Um release comum do proxy não exige mudá-la.
+- Ela só pode apontar para um release publicado com os binários. Quem instala o
+  mod pela primeira vez recebe o que está em `main`, seja qual for a `version`;
+  quem já o tem só recebe quando a `version` em
+  `claude-mod/.claude-plugin/plugin.json` aumenta. Por isso, se o mod depende do
+  release que está saindo (hoje, o v0.32.0):
+  1. faça o commit `chore: release` no branch e envie só a tag (o workflow
+     compila qualquer tag `v*`);
+  2. espere `gh release view v<REQUIRED_PROXY>` listar os binários e os `.sha256`;
+  3. só então leve o branch a `main`, sem squash, para a tag ficar no histórico;
+  4. aumente a `version` do mod, nesse mesmo merge ou depois.
+- O mod recusa qualquer proxy numerado abaixo de `REQUIRED_PROXY`. Builds debug
+  se identificam como `<versão>-dev` e são aceitos com qualquer número: é o que
+  deixa o desenvolvimento e o e2e funcionarem antes do release. Um
+  `cargo build --release` local não tem o sufixo e segue a regra dos usuários.
+- `MOD_API` (em `src/lib.rs` e em `claude-mod/hooks/register.tsx`) é o número do
+  contrato entre os dois. O mod só aceita um proxy com o mesmo número e, se não
+  bater, diz qual lado atualizar. Aumente-o nos dois arquivos, e só então,
+  quando uma mudança quebrar o outro lado: rota, campo ou cabeçalho que o mod
+  usa removido ou com outro sentido. Campo ou rota novos e opcionais não contam.
+  Nunca mude `version` e `api` nas respostas: é por eles que um mod antigo
+  descobre que precisa ser atualizado. Ao aumentar `MOD_API`, aumente também
+  `REQUIRED_PROXY` para o primeiro release com o número novo.
+- Ao mudar `install.sh` ou `install.ps1`, copie-os para `claude-mod/scripts/`;
+  `e2e/install.test.ts` (no CI) falha se divergirem.
 
 ### Regras
 - Todos os 4 primeiros itens acima devem passar **antes** de `git commit` /
