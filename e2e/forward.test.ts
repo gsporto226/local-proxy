@@ -160,8 +160,12 @@ describe("forward proxy", () => {
     };
     const intercepted = await viaProxy("/v1/messages", init);
     expect(intercepted.status, await readBody(intercepted)).toBe(200);
-    const direct = await fetch(`${proxy.base}/v1/messages`, init);
-    expect(direct.status, await readBody(direct)).toBe(413);
+    // The proxy refuses without reading the rest, so the client, still sending,
+    // sees either the 413 or the closed connection.
+    const before = mock.requests().length;
+    const direct = await fetch(`${proxy.base}/v1/messages`, init).then((r) => r.status, (err) => err.code);
+    expect([413, "ECONNRESET"]).toContain(direct);
+    expect(mock.requests().length).toBe(before);
   });
 
   test("plain requests the router does not know still 404", async () => {
