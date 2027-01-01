@@ -179,11 +179,11 @@ fn scope_json(scope: StatsScope<'_>) -> Value {
 
 fn cache_stats_json(cache: CacheStats, requests: u64) -> Value {
     let rate_percent = (cache.reported_requests > 0)
-        .then(|| cache.hit_requests as f64 / cache.reported_requests as f64 * 100.0);
+        .then_some(cache.hit_requests as f64 / cache.reported_requests as f64 * 100.0);
     let coverage_percent =
-        (requests > 0).then(|| cache.reported_requests as f64 / requests as f64 * 100.0);
+        (requests > 0).then_some(cache.reported_requests as f64 / requests as f64 * 100.0);
     let read_percent = (cache.reported_input_tokens > 0)
-        .then(|| cache.read_tokens as f64 / cache.reported_input_tokens as f64 * 100.0);
+        .then_some(cache.read_tokens as f64 / cache.reported_input_tokens as f64 * 100.0);
     json!({
         "read_tokens": cache.read_tokens,
         "write_tokens": cache.write_tokens,
