@@ -1,7 +1,7 @@
 // Live prompt-cache check against the real Anthropic API, required before a
 // release (AGENTS.md, item 6). Runs the real `claude` CLI through a proxy on
-// the user's real config, for three turns of one session, and asserts the last
-// one reads the cached prefix. Once per way in and model. The ways in:
+// the user's real config, for three turns of one session, and asserts every
+// one after the first reads the cached prefix. Once per way in and model. The ways in:
 // - forward: HTTPS_PROXY + NODE_EXTRA_CA_CERTS, exactly what `launch claude` sets;
 // - mod: a plain `claude` whose requests the mod routes, in a throwaway Claude
 //   config with a fake login, so only the proxy's accounts are used.
@@ -15,9 +15,9 @@ import { spawn } from "bun";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { join } from "node:path";
 
-import { BINARY, findFreePort, waitHealth, type ProxyHandle } from "./helpers";
+import { BINARY, claudeEnv, findFreePort, waitHealth, type ProxyHandle } from "./helpers";
 
 // Comma-separated; override with LOCAL_PROXY_LIVE_MODELS.
 const MODELS = (process.env.LOCAL_PROXY_LIVE_MODELS
@@ -74,19 +74,8 @@ function forwardEnv() {
   return env;
 }
 
-function modEnv() {
-  return {
-    // Nothing of a session running this; `Path` would win over our `PATH` on Windows.
-    ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(claude|anthropic)|_proxy$|^path$/i.test(name))),
-    PATH: `${dirname(BINARY)}${delimiter}${process.env.PATH}`,
-    // The CLI the mod asks for the proxy's address answers with this one.
-    LOCAL_PROXY_PORT: String(proxy.port),
-    CLAUDE_CONFIG_DIR: claudeDir,
-    // Not a fake subscription token: with one, Claude Code asks Anthropic for the
-    // organization's policy and, unanswered, refuses every request a mod makes.
-    ANTHROPIC_API_KEY: "test-only",
-  };
-}
+// The CLI the mod asks for the proxy's address answers with this run's.
+const modEnv = () => claudeEnv(claudeDir, { LOCAL_PROXY_CONFIG_DIR: configDir, LOCAL_PROXY_PORT: String(proxy.port) });
 
 // fake-anthropic sits beneath the mod: a request it did not route is answered
 // there, without cache usage, and the fake login never leaves the machine.
@@ -114,14 +103,12 @@ describe.skipIf(skipReason).each(WAYS)("live: prompt cache via real API (%s)", (
     if (way === "mod") expect((await claude(way, "default", ["/proxy routing on"], { ANTHROPIC_BASE_URL: proxy.base })).result).toContain("Routing is on.");
   }, 90000);
 
-  test.each(MODELS)("%s: the last of three turns reads the cached prefix", async (model) => {
-    // Three turns, asserting the last: OpenAI sometimes misses right after
-    // the first write, which would make a two-turn check flaky.
+  test.each(MODELS)("%s: from the second turn on, the cached prefix is read", async (model) => {
     const first = await claude(way, model, ["Reply with exactly: one"]);
     const second = await claude(way, model, ["--resume", first.session_id, "Reply with exactly: two"]);
     const last = await claude(way, model, ["--resume", first.session_id, "Reply with exactly: three"]);
     console.log("[live-cache]", way, model, { first: first.usage, second: second.usage, last: last.usage });
-    expect(last.usage.cache_read_input_tokens ?? 0).toBeGreaterThan(0);
+    for (const [turn, { usage }] of Object.entries({ second, last })) expect(usage.cache_read_input_tokens ?? 0, turn).toBeGreaterThan(0);
     const log = readFileSync(proxyLog, "utf8").split("\n");
     expect(log.filter((line) => line.includes("request usage") && line.includes(first.session_id)).length).toBeGreaterThanOrEqual(3);
     expect(log.filter((line) => line.includes("StablePrefixChanged") && line.includes(first.session_id))).toEqual([]);

@@ -15,6 +15,14 @@
 /// `RUST_LOG=local_proxy=...` entry.
 pub const LOG_TARGET: &str = "local_proxy";
 
+/// The version this binary reports to clients. A debug build says so: it may
+/// hold what the next release will, so the mod's minimum does not apply to it.
+pub const VERSION: &str = if cfg!(debug_assertions) {
+    concat!(env!("CARGO_PKG_VERSION"), "-dev")
+} else {
+    env!("CARGO_PKG_VERSION")
+};
+
 pub mod adapters;
 pub mod application;
 pub mod bootstrap;

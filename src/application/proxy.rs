@@ -128,15 +128,7 @@ pub fn serves_model(state: &RuntimeState, model: &str) -> bool {
     if !own_claude_id {
         return true;
     }
-    let bare = model.strip_suffix("[1m]").unwrap_or(model);
-    let routed = state.config.routes.iter().any(|route| {
-        if route.prefix {
-            bare.starts_with(&route.model)
-        } else {
-            bare == route.model
-        }
-    });
-    routed || CLAUDE_PROVIDERS.iter().any(|p| is_connected(state, p))
+    state.router.has_route(model) || CLAUDE_PROVIDERS.iter().any(|p| is_connected(state, p))
 }
 
 /// Resolve the model a request asks for to `(provider, upstream model,

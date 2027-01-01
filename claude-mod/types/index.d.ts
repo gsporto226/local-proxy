@@ -88,13 +88,14 @@ export type ProxyStatusline = {
   /** the reasoning depth the provider actually received for this model */
   thinking: { requested: string | null; upstream: string } | null
 }
-/** An admin call waiting on the person's confirmation. */
+/** What waits on the person's confirmation. */
 export type ProxyPending =
-  | { label: string; method: string; path: string; body?: unknown }
+  /** an admin call */
+  | { kind: 'call'; label: string; method: string; path: string; body?: unknown }
   /** adding the proxy's models to `/model`, which writes the person's settings */
-  | { label: string; detail: string; menu: true }
+  | { kind: 'menu'; label: string; detail: string }
   /** installing the proxy's binary */
-  | { label: string; detail: string; install: true }
+  | { kind: 'install'; label: string; detail: string }
 /** The mod's rows in the `/model` menu; `isStale` once the proxy's catalog differs from them. */
 export type ProxyMenu = { rows: number; isStale: boolean }
 
@@ -128,7 +129,7 @@ declare module 'claude-code' {
       /** whether the mod sends the session's model requests to the proxy */
       routing: boolean
       /** Claude Code got an answer from a model without the mod seeing any request of it */
-      unheard: boolean
+      bypassed: boolean
       menu: ProxyMenu
     }
   }

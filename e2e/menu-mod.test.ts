@@ -5,9 +5,9 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { join } from "node:path";
 
-import { authStorePath, BINARY, findFreePort, isolatedConfigDir, startProxy, type ProxyHandle } from "./helpers";
+import { authStorePath, claudeEnv, findFreePort, isolatedConfigDir, startProxy, type ProxyHandle } from "./helpers";
 import { mockConfig, startMockUpstream, type MockUpstream } from "./mock-upstream";
 
 const CLAUDE = Bun.which("claude");
@@ -16,12 +16,6 @@ const claudeDir = mkdtempSync(join(tmpdir(), "claude-menu-"));
 const settingsPath = join(claudeDir, "settings.json");
 let mock: MockUpstream;
 let proxy: ProxyHandle;
-
-// Nothing of the session running the tests may leak in: its endpoint above all.
-// `Path` too: beside our `PATH` it wins on Windows, and the installed proxy would run.
-const cleanEnv = Object.fromEntries(
-  Object.entries(process.env).filter(([name]) => !/^(claude|anthropic|local_proxy)|_proxy$|^path$/i.test(name)),
-);
 
 /** A `claude -p` held open, asked over its control channel. */
 function open(env: Record<string, string> = {}) {
@@ -34,14 +28,7 @@ function open(env: Record<string, string> = {}) {
     ],
     {
       cwd: claudeDir,
-      env: {
-        ...cleanEnv,
-        ...isolatedEnv,
-        PATH: `${dirname(BINARY)}${delimiter}${process.env.PATH}`,
-        CLAUDE_CONFIG_DIR: claudeDir,
-        ANTHROPIC_API_KEY: "test-only",
-        ...env,
-      },
+      env: claudeEnv(claudeDir, { ...isolatedEnv, ...env }),
       stdin: "pipe",
       stdout: "pipe",
       stderr: "ignore",

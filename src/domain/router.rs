@@ -3,6 +3,12 @@ use std::sync::Arc;
 
 use crate::domain::config::{Config, Provider};
 
+/// `model` without the context hint Claude Code strips before sending. Accepted
+/// for CLI selections and clients that preserve the suffix.
+fn without_hint(model: &str) -> &str {
+    model.strip_suffix("[1m]").unwrap_or(model)
+}
+
 /// Errors produced while building or querying a [`Router`].
 #[derive(Debug, thiserror::Error)]
 pub enum RouterError {
@@ -142,9 +148,7 @@ impl Router {
         is_connected: &dyn Fn(&str) -> bool,
         strict: bool,
     ) -> Result<ResolvedRoute, RouterError> {
-        // Claude Code strips this hint before sending requests. Accept it
-        // here too for CLI selections and clients that preserve the suffix.
-        let model = model.strip_suffix("[1m]").unwrap_or(model);
+        let model = without_hint(model);
         if let Some(&route_idx) = self.exact.get(model) {
             return Ok(self.resolve_route(route_idx, model));
         }
@@ -166,15 +170,7 @@ impl Router {
             }
         }
 
-        let mut best: Option<(usize, usize)> = None;
-        for &route_idx in &self.prefixes {
-            let route = &self.config.routes[route_idx];
-            let len = route.model.len();
-            if model.starts_with(&route.model) && best.is_none_or(|(best_len, _)| len > best_len) {
-                best = Some((len, route_idx));
-            }
-        }
-        if let Some((_, route_idx)) = best {
+        if let Some(route_idx) = self.prefix_route(model) {
             return Ok(self.resolve_route(route_idx, model));
         }
 
@@ -215,6 +211,26 @@ impl Router {
         Err(RouterError::ModelNotFound {
             model: model.to_string(),
         })
+    }
+
+    /// Whether the config routes `model`, by its exact name or by a prefix.
+    #[must_use]
+    pub fn has_route(&self, model: &str) -> bool {
+        let model = without_hint(model);
+        self.exact.contains_key(model) || self.prefix_route(model).is_some()
+    }
+
+    /// The prefix route for `model`: the longest match, the first of equals.
+    fn prefix_route(&self, model: &str) -> Option<usize> {
+        let mut best: Option<(usize, usize)> = None;
+        for &route_idx in &self.prefixes {
+            let route = &self.config.routes[route_idx];
+            let len = route.model.len();
+            if model.starts_with(&route.model) && best.is_none_or(|(best_len, _)| len > best_len) {
+                best = Some((len, route_idx));
+            }
+        }
+        best.map(|(_, route_idx)| route_idx)
     }
 
     /// Catalog of models a client may request: exact route models plus each
@@ -442,6 +458,17 @@ mod tests {
         let resolved = router.resolve_model("claude-opus-3", &|_| true).unwrap();
         assert_eq!(resolved.provider.name, "anthropic");
         assert_eq!(resolved.upstream_model, "claude-opus-4-1");
+    }
+
+    #[test]
+    fn has_route_sees_exact_and_prefix_routes_only() {
+        let router = router_for(config());
+        for model in ["gpt-4o", "gpt-4o[1m]", "claude-opus-3"] {
+            assert!(router.has_route(model), "{model}");
+        }
+        for model in ["gpt-native-1", "openai/gpt-4o", "gpt-4o-mini"] {
+            assert!(!router.has_route(model), "{model}");
+        }
     }
 
     #[test]

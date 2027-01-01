@@ -1,6 +1,8 @@
 import { atom, read, update } from 'claude-code'
 import type { Elements, EngineInterface, Hook, Register } from 'claude-code'
 
+import { isMenuRow, menuSettings, parseSettings, PROXY_ID } from './menu-settings'
+import type { CatalogModel } from './menu-settings'
 import type { AccountUsageResult, CacheDiagnostic, ProxyAccount, ProxyCacheStats, ProxyMenu, ProxyPending, ProxyRateLimits, ProxyState, ProxyStats, ProxyStatsWindow, ProxyStatus, ProxyStatusline } from '../types'
 
 type $ = EngineInterface
@@ -125,14 +127,14 @@ const confirm = atom({ plugin: 'local-proxy', key: 'confirm' } as const, null)
 const error = atom({ plugin: 'local-proxy', key: 'error' } as const, null)
 const proxyState = atom({ plugin: 'local-proxy', key: 'proxyState' } as const, 'stopped')
 const routing = atom({ plugin: 'local-proxy', key: 'routing' } as const, false)
-const unheard = atom({ plugin: 'local-proxy', key: 'unheard' } as const, false)
+const bypassed = atom({ plugin: 'local-proxy', key: 'bypassed' } as const, false)
 const menu = atom({ plugin: 'local-proxy', key: 'menu' } as const, { rows: 0, isStale: false })
 const accountFilter = atom({ plugin: 'local-proxy', key: 'accountFilter' } as const, '')
 
 // The proxy this session talks to: the one it was launched through, else the
 // configured one once routing or the panel needed it. Undefined: none so far.
 let origin: string | undefined
-// The proxy Claude Code itself was pointed at (`launch`), settled once per load:
+// The proxy Claude Code itself was pointed at (`launch`), once that is known:
 // such a session already reaches it, so the mod must not reroute its requests.
 let launched: Promise<string | undefined> | undefined
 let originalContextWindow: string | undefined
@@ -148,7 +150,7 @@ async function syncContextWindow($: $) {
   try {
     const model = await $.session.model()
     // A model left to Anthropic keeps Claude Code's own window.
-    if (!model || (!(await launched) && !(await isRouting($) && await proxyServes($, model)))) return await restore()
+    if (!model || (!(await isLaunched($)) && !(await isRouting($) && await proxyServes($, model)))) return await restore()
     const data = await api<{ context_window: unknown }>($, 'GET', `/admin/model-context?model=${encodeURIComponent(model)}`)
     const window = data.context_window
     if (typeof window !== 'number' || !Number.isSafeInteger(window) || window <= 0) return await restore()
@@ -160,6 +162,9 @@ async function syncContextWindow($: $) {
   }
 }
 
+const LOOPBACK = ['127.0.0.1', 'localhost', '[::1]']
+
+/** The proxy Claude Code was pointed at, if any; throws when that cannot be told. */
 async function detect($: $) {
   // Base-URL launch sets ANTHROPIC_BASE_URL; forward launch (Code Mode) sets only HTTPS_PROXY.
   const raw = (await $.env.get('ANTHROPIC_BASE_URL')) || (await $.env.get('HTTPS_PROXY'))
@@ -169,11 +174,35 @@ async function detect($: $) {
   } catch {
     return undefined
   }
-  if (!['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) return undefined
-  // Only local-proxy answers /admin/status with a version; another local gateway does not.
-  const r = await $.http.fetch(`${url.origin}/admin/status`, { method: 'GET' }).catch(() => null)
-  return r?.ok && JSON.parse(r.text || '{}').version ? url.origin : undefined
+  if (!LOOPBACK.includes(url.hostname)) return undefined
+  // `launch` also names its proxy's port: no need to ask, so no way to get it wrong.
+  if (url.port && url.port === (await $.env.get('LOCAL_PROXY_PORT'))) return url.origin
+  const r = await $.http.fetch(`${url.origin}/admin/status`, { method: 'GET', timeoutMs: 5000 }).catch(err => {
+    // Nobody there, or a program that hangs up on a plain request. A timeout or
+    // a refusal of Claude Code's own says nothing about who is there.
+    if (/ECONNREFUSED|ECONNRESET|closed/i.test(messageOf(err))) return null
+    throw new Error(`could not tell whether this session was launched through local-proxy: ${messageOf(err)}`)
+  })
+  // Only local-proxy answers with a version; another local gateway does not, nor always in JSON.
+  try {
+    return r?.ok && JSON.parse(r.text).version ? url.origin : undefined
+  } catch {
+    return undefined
+  }
 }
+
+/** `detect`, settled once per load; a failure to tell is not kept, so the next call asks again. */
+function ownProxy($: $) {
+  return launched ??= detect($).then(at => {
+    if (at) origin = at
+    return at
+  }, err => {
+    launched = undefined
+    throw err
+  })
+}
+/** For what sends no model request, a session that cannot tell yet counts as not launched. */
+const isLaunched = ($: $) => ownProxy($).then(Boolean, () => false)
 
 /** Why the proxy cannot be used: the state the panel shows, and the cause with what to do. */
 class Unavailable extends Error {
@@ -198,16 +227,17 @@ async function places($: $) {
 }
 
 /**
- * Runs the CLI from PATH, else from where the installer puts it. Never in the
- * session's directory: the CLI would take a `config.yaml` there as its own.
+ * Runs the CLI from PATH, else from where the installer puts it. In the home
+ * folder unless told otherwise: the CLI takes a `config.yaml` where it runs as
+ * its own, and the shared proxy's must not depend on the session's directory.
  */
-async function cli($: $, args: readonly string[], timeoutMs: number) {
+async function cli($: $, args: readonly string[], timeoutMs: number, cwd?: string) {
   const { home, installed } = await places($)
   for (const command of home ? ['local-proxy', installed] : ['local-proxy']) {
     // Windows runs a missing path through a shell, whose error is localized text.
     if (command === installed && !(await $.fs.exists(installed).catch(() => false))) break
     try {
-      return await $.process.run([command, ...args], { timeoutMs, ...(home ? { cwd: home } : {}) })
+      return await $.process.run([command, ...args], { timeoutMs, ...(cwd ?? home ? { cwd: cwd ?? home } : {}) })
     } catch (err) {
       // The installed file exists: "not found" there is its loader, missing on this system.
       if (command === installed || !/ENOENT|not found/i.test(String(err))) throw new Unavailable('error', `could not run ${command}: ${messageOf(err)}`)
@@ -216,17 +246,36 @@ async function cli($: $, args: readonly string[], timeoutMs: number) {
   throw new Unavailable('absent', 'local-proxy is not installed (looked in PATH and in ~/.local/bin); /proxy can install it')
 }
 
+/** `2.1.321` as one number; infinite for a version that does not read as a release. */
+function release(version: string) {
+  const parts = /^(\d+)\.(\d+)\.(\d+)/.exec(version)
+  return parts ? Number(parts[1]) * 1e8 + Number(parts[2]) * 1e4 + Number(parts[3]) : Infinity
+}
+
+/** A debug build (`-dev`) is numbered after the last release but may hold the next one. */
+const isNewEnough = (version: unknown) =>
+  typeof version === 'string' && (version.endsWith('-dev') || release(version) >= release(REQUIRED_PROXY))
+const tooOld = (what: string, fix = '') =>
+  new Unavailable('incompatible', `${what} is too old: this mod needs ${REQUIRED_PROXY} or newer. Run \`local-proxy update\`${fix}`)
+
 /** The configured proxy's address and whether something answers there, from the CLI: the port is its to know. */
 async function locate($: $) {
   const { exitCode, stdout, stderr } = await cli($, ['status', '--json'], 10_000)
+  let found
   try {
-    const { address, state } = JSON.parse(stdout)
-    return { origin: new URL(address).origin, isRunning: state === 'running' }
+    const { address, state, version } = JSON.parse(stdout)
+    found = { url: new URL(address), isRunning: state === 'running', version }
   } catch {
     // A release from before `--json` rejects it by name.
     if (exitCode !== 0 && !stderr.includes('--json')) throw new Unavailable('error', plain(stderr).trim() || `local-proxy status: exit ${exitCode}`)
-    throw new Unavailable('incompatible', `the installed local-proxy is too old: this mod needs ${REQUIRED_PROXY} or newer. Run \`local-proxy update\``)
+    throw tooOld('the installed local-proxy')
   }
+  if (!isNewEnough(found.version)) throw tooOld(`the installed local-proxy ${found.version}`)
+  // The routes the mod uses answer loopback peers only, and no one dials a LAN address from loopback.
+  if (!LOOPBACK.includes(found.url.hostname)) {
+    throw new Unavailable('error', `\`server.host\` in the local-proxy config is ${found.url.hostname}, where the proxy does not serve this mod. Set it to 127.0.0.1, or to 0.0.0.0 to serve your network too`)
+  }
+  return { origin: found.url.origin, isRunning: found.isRunning }
 }
 
 async function base($: $) {
@@ -240,12 +289,11 @@ async function askRoute($: $, at: string, model: string): Promise<boolean> {
       .catch(err => { throw unanswered(err, `nothing answers at ${at}; start it with \`local-proxy serve --background\``) })
     try { return JSON.parse(r.text) ?? {} } catch { return {} }
   }
-  const { proxy } = await get(`/admin/route?model=${encodeURIComponent(model)}`)
-  if (typeof proxy === 'boolean') return proxy
-  // ponytail: a proxy is new enough when it has this route; compare versions once a release breaks the mod some other way.
-  const { version } = await get('/admin/status')
-  throw version
-    ? new Unavailable('incompatible', `the proxy at ${at} is ${version}, too old: this mod needs ${REQUIRED_PROXY} or newer. Run \`local-proxy update\`, then \`local-proxy stop\``)
+  const { proxy, version } = await get(`/admin/route?model=${encodeURIComponent(model)}`)
+  if (typeof proxy === 'boolean' && isNewEnough(version)) return proxy
+  const old = version ?? (await get('/admin/status')).version
+  throw old
+    ? tooOld(`the proxy at ${at} (${old})`, ', then `local-proxy stop`')
     : new Unavailable('error', `another program answers at ${at}; change \`server.port\` in the local-proxy config`)
 }
 
@@ -308,7 +356,7 @@ async function installer($: $) {
 async function askInstall($: $) {
   const plan = await installer($)
   if (plan) await ask($, {
-    install: true,
+    kind: 'install',
     label: `Install local-proxy ${plan.tag}`,
     detail: `This downloads it from ${plan.source}, checks its SHA256, writes ${plan.target} and starts it.`,
   })
@@ -349,7 +397,7 @@ async function setRouting($: $, on: boolean) {
   try {
     await $.store.set('routing', on)
     await update($, routing, () => on)
-    if (on && !(await launched)) {
+    if (on && !(await isLaunched($))) {
       await connect($)
       await refresh($, true)
     }
@@ -375,46 +423,41 @@ async function proxyServes($: $, model: string): Promise<string | undefined> {
 }
 
 /** Answers a model request in the proxy's place. A 400 is shown as is and not retried. */
-function refusal(cause: string, advice = 'to go there directly, turn routing off in /proxy') {
-  const message = `local-proxy: ${cause}. This request was not sent to Anthropic; ${advice}.`
+function failure(message: string) {
   return { value: {
     status: 400,
     ok: false,
     headers: { 'content-type': 'application/json' },
-    text: JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message } }),
+    text: JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: `local-proxy: ${message}.` } }),
   } }
 }
+const refusal = (cause: string, advice = 'to go there directly, turn routing off in /proxy') =>
+  failure(`${cause}. This request was not sent to Anthropic; ${advice}`)
 
-// The proxy's ids in Claude Code: the Code Mode prefix (`/model` rows) and the gateway marker.
-const CODE_MODE_PREFIX = 'claude-opus-5-5+'
-const PROXY_ID = /^(?:claude-opus-5-5\+)?(?:anthropic:)?/
-
-/** The proxy model in a request Anthropic could only answer with "not found". */
+/**
+ * The proxy model in a request Anthropic could only answer with "not found":
+ * any id not Claude's own (`claude-...`). Claude Code sends full ids, never `opus` or `sonnet`.
+ */
 function proxyModel(body: unknown) {
   try {
-    const model = String(JSON.parse(String(body)).model)
+    const { model } = JSON.parse(String(body))
+    if (typeof model !== 'string') return undefined
     const bare = model.replace(PROXY_ID, '')
-    return bare !== model || bare.includes('/') ? bare : undefined
+    return bare !== model || bare.includes('/') || !/^claude/i.test(bare) ? bare : undefined
   } catch {
     return undefined
   }
 }
 
 // Whether any request of Claude Code's own reached this module: proof that nothing withholds them.
-let heard = false
-
-/** `2.1.321` as one number; infinite for a version that does not read as a release. */
-function release(version: string) {
-  const parts = /^(\d+)\.(\d+)\.(\d+)/.exec(version)
-  return parts ? Number(parts[1]) * 1e8 + Number(parts[2]) * 1e4 + Number(parts[3]) : Infinity
-}
+let sawRequest = false
 
 /** Why routing cannot work in this session, whatever the switch says; undefined when nothing is known against it. */
 async function obstacle($: $): Promise<string | undefined> {
-  if (await launched) return undefined
+  if (await isLaunched($)) return undefined
   const { version } = await $.session.version().catch(() => ({ version: '' }))
   if (release(version) < release(ROUTING_SINCE)) return `Claude Code ${version} is too old for routing, which needs ${ROUTING_SINCE} or newer. Update it with \`claude update\`.`
-  if (await read($, unheard)) return 'Routing has no effect here: the model requests of this session do not reach this mod. An organization that manages Claude Code (managed settings, Team or Enterprise login) keeps them from personal mods; another mod that answers them first does too.'
+  if (await read($, bypassed)) return 'Routing has no effect here: the model requests of this session do not reach this mod. An organization that manages Claude Code (managed settings, Team or Enterprise login) keeps them from personal mods; another mod that answers them first does too.'
   return undefined
 }
 
@@ -425,83 +468,44 @@ const MODEL_REQUEST = /^https:\/\/api\.anthropic\.com(\/v1\/messages(?:\/count_t
  * serves their model. One it should get but cannot is refused, never passed on.
  */
 export const route: Hook<'http.fetch'> = async ($, e, next) => {
-  if (next.origin.plugin === 'engine') heard = true
+  if (next.origin.plugin === 'engine') sawRequest = true
   const path = next.origin.plugin === 'engine' && MODEL_REQUEST.exec(e.url)?.[1]
-  if (!path || (await (launched ??= detect($)))) return next(e)
-  if (!(await isRouting($))) {
-    const model = proxyModel(e.init?.body)
-    return model ? refusal(`${model} is a proxy model and routing is off`, 'turn routing on in /proxy (or `/proxy routing on`), or pick a Claude model in /model') : next(e)
-  }
+  if (!path) return next(e)
+  let at: string | undefined
+  let sessionId = ''
   try {
-    const at = await proxyServes($, JSON.parse(String(e.init?.body)).model)
-    if (at) {
-      // The engine keeps credentials to Anthropic's own origin; send no placeholder.
-      const headers = Object.fromEntries(Object.entries(e.init?.headers ?? {}).filter(([, value]) => !value.includes('[redacted]')))
-      e = { url: `${at}/mod${path}`, init: { ...e.init, compress: undefined, headers: {
-        ...headers,
-        'x-local-proxy-mod': '1',
-        // Withheld with the credentials, and the key to this session's account, stats and OpenAI cache.
-        'x-claude-code-session-id': await $.session.id(),
-      } } }
+    const isOn = await isRouting($)
+    const model = proxyModel(e.init?.body)
+    // Asked only when the answer matters: no trouble in telling holds up any other request.
+    if ((isOn || model) && !(await ownProxy($))) {
+      if (!isOn) return refusal(`${model} is a proxy model and routing is off`, 'turn routing on in /proxy (or `/proxy routing on`), or pick a Claude model in /model')
+      at = await proxyServes($, JSON.parse(String(e.init?.body)).model)
+      sessionId = await $.session.id()
     }
   } catch (err) {
     return refusal(messageOf(err))
   }
-  return next(e)
-}
-
-type CatalogModel = { id: string; display_name: string }
-
-/** The proxy's catalog as `/model` rows. The ids keep Code Mode on, as in `launch`. */
-const menuRows = (catalog: readonly CatalogModel[]) => catalog.map(m => ({
-  model: CODE_MODE_PREFIX + m.id.replace(PROXY_ID, ''),
-  label: m.display_name,
-  description: 'local-proxy',
-}))
-type MenuRow = ReturnType<typeof menuRows>[number]
-// A row says itself that the mod wrote it, so nothing else has to remember.
-const isMenuRow = (row: any): row is MenuRow =>
-  row?.description === 'local-proxy' && String(row.model).startsWith(CODE_MODE_PREFIX)
-
-/** The settings in `text`; throws on whatever a rewrite could lose. */
-function parseSettings(text: string): { settings: Record<string, unknown>; picker: Record<string, unknown>; options: unknown[] } {
-  const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
-  let settings: unknown
+  if (!at) return next(e)
+  // The engine keeps credentials to Anthropic's own origin; send no placeholder.
+  const headers = Object.fromEntries(Object.entries(e.init?.headers ?? {}).filter(([, value]) => !value.includes('[redacted]')))
   try {
-    settings = JSON.parse(text.replace(/^\uFEFF/, ''))
-  } catch {
-    throw new Error('it is not valid JSON')
+    return await next({ url: `${at}/mod${path}`, init: { ...e.init, compress: undefined, headers: {
+      ...headers,
+      'x-local-proxy-mod': '1',
+      // Withheld with the credentials, and the key to this session's account, stats and OpenAI cache.
+      'x-claude-code-session-id': sessionId,
+    } } })
+  } catch (err) {
+    if (next.signal.aborted) throw err
+    // Left to itself Claude Code would send it again, and the proxy may have acted on it already.
+    return failure(`the proxy at ${at} went away before it answered: ${messageOf(err)}. It may have received this request, so it was not sent again. Send your message again to retry`)
   }
-  // U+FFFD: bytes that are not UTF-8, already lost in reading.
-  if (!isObject(settings) || text.includes('\uFFFD')) throw new Error('it is not a UTF-8 JSON object')
-  const picker = settings.modelPicker ?? {}
-  if (!isObject(picker) || !Array.isArray(picker.options ?? [])) throw new Error('its modelPicker has an unknown shape')
-  return { settings, picker, options: (picker.options ?? []) as unknown[] }
-}
-
-/**
- * settings.json with the mod's `/model` rows made those of `catalog` (none for
- * an empty one). The person's rows, other settings and formatting stay.
- */
-export function menuSettings(text: string, catalog: readonly CatalogModel[]) {
-  const { settings, picker, options } = parseSettings(text)
-  const kept = options.filter(row => !isMenuRow(row))
-  const added = menuRows(catalog).filter(row => !kept.some((own: any) => own?.model === row.model))
-  const next = [...kept, ...added]
-  if (JSON.stringify(next) === JSON.stringify(options)) return text
-  const { modelPicker: _, ...rest } = settings
-  const isEmpty = !next.length && Object.keys(picker).every(key => key === 'options')
-  const value = isEmpty ? rest : { ...settings, modelPicker: { ...picker, options: next } }
-  const json = JSON.stringify(value, null, /^\uFEFF?\s*\{\r?\n([ \t]+)/.exec(text)?.[1] ?? 2)
-  return (text.startsWith('\uFEFF') ? '\uFEFF' : '')
-    + (text.includes('\r\n') ? json.replaceAll('\n', '\r\n') : json)
-    + /\s*$/.exec(text)![0]
 }
 
 async function settingsPath($: $) {
   const dir = await $.env.get('CLAUDE_CONFIG_DIR')
   if (dir) return `${dir}/settings.json`
-  const home = (await $.env.get('USERPROFILE')) || (await $.env.get('HOME'))
+  const { home } = await places($)
   if (!home) throw new Error('could not find your Claude Code settings: no home folder')
   return `${home}/.claude/settings.json`
 }
@@ -521,6 +525,7 @@ async function writeMenu($: $, catalog: readonly CatalogModel[]) {
     if (next === text) return
     const draft = `${target}.local-proxy-${await $.session.id()}.tmp`
     try {
+      // A file `$.fs` creates is its owner's alone (0600), so this never opens the settings to others.
       await $.fs.write(draft, next)
       // ponytail: a writer between this look and the rename loses its change; settings.json has no lock to take.
       if ((await version()) !== before) throw new Error('it was changed meanwhile; try again')
@@ -530,7 +535,7 @@ async function writeMenu($: $, catalog: readonly CatalogModel[]) {
       throw err
     }
   } catch (err) {
-    throw new Error(`${path} was not changed: ${err instanceof Error ? err.message : String(err)}`)
+    throw new Error(`${path} was not changed: ${messageOf(err)}`)
   }
 }
 
@@ -558,7 +563,7 @@ async function setMenu($: $, on: boolean) {
     await writeMenu($, on ? await fetchCatalog($) : [])
     await update($, error, () => null)
   } catch (err) {
-    await update($, error, () => err instanceof Error ? err.message : String(err))
+    await update($, error, () => messageOf(err))
   }
   await readMenu($)
 }
@@ -566,12 +571,12 @@ async function setMenu($: $, on: boolean) {
 async function askMenu($: $) {
   try {
     await ask($, {
-      menu: true,
+      kind: 'menu',
       label: `Add ${(await fetchCatalog($)).length} proxy models to the /model menu`,
       detail: `This adds one modelPicker row per model to ${await settingsPath($)}. Your other settings and rows and the built-in models stay. The rows need routing on; you can remove them here.`,
     })
   } catch (err) {
-    await update($, error, () => err instanceof Error ? err.message : String(err))
+    await update($, error, () => messageOf(err))
   }
 }
 
@@ -619,7 +624,7 @@ function changed(key: string, value: unknown) {
  */
 async function refresh($: $, full = false) {
   try {
-    if (!(await launched)) await askRoute($, await base($), 'probe')
+    if (!(await isLaunched($))) await askRoute($, await base($), 'probe')
     const sid = await $.session.id()
     const selectedWindow = await read($, win)
     const statsPath = selectedWindow === 'session'
@@ -668,7 +673,7 @@ let interactive = false
 
 // Published under id 'local-proxy' via `$.statusline.publish` for a status line mod to render.
 async function statusLine($: $) {
-  if (!origin || !((await launched) || (await isRouting($)))) return
+  if (!origin || !((await isLaunched($)) || (await isRouting($)))) return
   const [u, modelId, effort, rl, acc, pinned, sid] = await Promise.all([
     $.session.usage(),
     $.session.model(),
@@ -816,8 +821,8 @@ export const register: Register = (on, options) => {
 
   on('session.start', async ($, e, next) => {
     interactive = e.isInteractive
-    launched = detect($)
-    origin = await launched
+    launched = origin = undefined
+    await isLaunched($)
     const isOn = await isRouting($).catch(() => false)
     await update($, routing, () => isOn)
     // Headless with no proxy in play: nothing to offer, so no command either.
@@ -887,8 +892,8 @@ export const register: Register = (on, options) => {
       await statusLine($)
     }
     const result = yield* next(e)
-    // Answered by a model, so a request went out: this module heard it, or never will.
-    if (result?.usage && changed('unheard', !heard)) await update($, unheard, () => !heard)
+    // Answered by a model, so a request went out: this module saw it, or never will.
+    if (result?.usage && changed('bypassed', !sawRequest)) await update($, bypassed, () => !sawRequest)
     return result
   })
 
@@ -898,11 +903,11 @@ export const register: Register = (on, options) => {
     if (args.length === 0) {
       try {
         // The config may have moved it since; a launched session's stays put.
-        if (!(await launched)) origin = undefined
+        if (!(await isLaunched($))) origin = undefined
         const isOn = await isRouting($)
         await update($, routing, () => isOn)
         await refresh($, true)
-        if (!(await launched)) await readMenu($)
+        if (!(await isLaunched($))) await readMenu($)
         // Nothing to list without a proxy: open where it can be started.
         if (!(await read($, status))) await update($, tab, () => 'Status')
         // Focused, so digits and Enter go to the panel, not the prompt; Esc closes it.
@@ -952,7 +957,8 @@ export const register: Register = (on, options) => {
         return { text: result.message }
       }
       if (args[0] === 'model' || args[0] === 'effort' || args[0] === 'default') return { text: 'Usage: /proxy model|effort [value|clear], or /proxy default model|effort [value|clear].' }
-      const { exitCode, stdout, stderr } = await cli($, args, 60_000)
+      // `launch` read the config from the directory it was run in; the CLI must edit that same one.
+      const { exitCode, stdout, stderr } = await cli($, args, 60_000, (await isLaunched($)) ? await $.session.root() : undefined)
       const out = [stdout.trimEnd(), stderr.trimEnd()].filter(Boolean).join('\n')
       return { text: exitCode === 0 ? out || '(no output)' : `${out}\n(exit ${exitCode})` }
     } catch (err) {
@@ -1000,7 +1006,7 @@ export const register: Register = (on, options) => {
       </Box>
     )
     const blocked = await obstacle($)
-    const routingRow = (await launched)
+    const routingRow = (await isLaunched($))
       ? <Text dimColor>This session was launched through the proxy.</Text>
       : (
         <Box flexDirection="column">
@@ -1051,7 +1057,7 @@ export const register: Register = (on, options) => {
       body = (
         <Box flexDirection="column" gap={0}>
           <Text bold>{pending.label}?</Text>
-          {'detail' in pending && <Text>{pending.detail}</Text>}
+          {pending.kind !== 'call' && <Text>{pending.detail}</Text>}
           <Box flexDirection="row" gap={2}>
             <Button
               key="confirm-yes"
@@ -1059,8 +1065,8 @@ export const register: Register = (on, options) => {
               variant="primary"
               onPress={async () => {
                 await update($, confirm, () => null)
-                if ('menu' in pending) await setMenu($, true)
-                else if ('install' in pending) {
+                if (pending.kind === 'menu') await setMenu($, true)
+                else if (pending.kind === 'install') {
                   await install($)
                   if (origin) await tick($)
                 }
@@ -1083,7 +1089,7 @@ export const register: Register = (on, options) => {
           <Button key="refresh" label="Refresh" plain autoFocus onPress={() => tick($)} />
           {kv('Proxy', <Text color="success">● running</Text>)}
           {kv('Version', st.version)}
-          {kv('Address', `127.0.0.1:${st.port}`)}
+          {kv('Address', origin ? new URL(origin).host : `127.0.0.1:${st.port}`)}
           {kv('PID', st.pid)}
           {kv('Session model', modelId?.replace(PROXY_ID, '') ?? '(Claude Code default)')}
           {kv('Session effort', effort?.model === modelId ? effortText(effort) : '(unknown until the next request)')}
@@ -1289,12 +1295,12 @@ export const register: Register = (on, options) => {
           <Text dimColor>Proxy defaults apply to new sessions when the client omits a value.</Text>
           <Button key="model" label={`Proxy default model: ${st?.model ?? '(first available)'}`} onPress={async () => {
             const selected = await choose($, 'Choose proxy default model', ['(clear)', ...mods])
-            if (selected === '(clear)') await ask($, { label: 'Clear proxy default model', method: 'PUT', path: '/admin/model', body: { model: null } })
+            if (selected === '(clear)') await ask($, { kind: 'call', label: 'Clear proxy default model', method: 'PUT', path: '/admin/model', body: { model: null } })
             else if (selected) await act($, 'PUT', '/admin/model', { model: selected })
           }} />
           <Button key="effort" label={`Proxy default effort: ${st?.effort ?? '(client decides)'}`} onPress={async () => {
             const selected = await choose($, 'Choose proxy default effort', ['(clear)', ...EFFORTS])
-            if (selected === '(clear)') await ask($, { label: 'Clear proxy default effort', method: 'PUT', path: '/admin/effort', body: { effort: null } })
+            if (selected === '(clear)') await ask($, { kind: 'call', label: 'Clear proxy default effort', method: 'PUT', path: '/admin/effort', body: { effort: null } })
             else if (selected) await act($, 'PUT', '/admin/effort', { effort: selected })
           }} />
           <Button key="default" label={`Default account: ${def ? `${def.provider}/${def.alias}` : '(none)'}`} onPress={async () => {
@@ -1316,6 +1322,7 @@ export const register: Register = (on, options) => {
                   autoFocus
                   onPress={() =>
                     ask($, {
+                      kind: 'call',
                       label: `Disconnect ${a.provider}/${a.alias}`,
                       method: 'DELETE',
                       path: `/admin/accounts/${encodeURIComponent(a.provider)}/${encodeURIComponent(a.alias)}`,
