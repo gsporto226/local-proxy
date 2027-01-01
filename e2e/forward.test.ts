@@ -130,7 +130,9 @@ describe("forward proxy", () => {
   });
 
   test("the mod's entry refuses a caller without its header or with a rebound Host", async () => {
-    expect((await viaMod({})).status).toBe(403);
+    const refused = await viaMod({});
+    expect(refused.status).toBe(403);
+    expect((await refused.json()).error).toContain("Claude Code mod");
     expect((await viaMod({ "x-local-proxy-mod": "1", host: "evil.example" })).status).toBe(403);
     // A page's cross-origin preflight is not granted.
     const preflight = await fetch(`${proxy.base}/mod/v1/messages`, {
@@ -141,9 +143,25 @@ describe("forward proxy", () => {
     expect(preflight.ok).toBe(false);
   });
 
-  test("a body above 4 MiB is accepted", async () => {
-    const res = await viaMod({ "x-local-proxy-mod": "1" }, undefined, "x".repeat(5 * 1024 * 1024));
+  test("the mod's entry refuses what a reverse proxy relays", async () => {
+    for (const name of ["forwarded", "x-real-ip", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"]) {
+      expect((await viaMod({ "x-local-proxy-mod": "1", [name]: "203.0.113.9" })).status, name).toBe(403);
+    }
+  });
+
+  test("a body above 4 MiB is accepted from Claude Code only", async () => {
+    const big = "x".repeat(5 * 1024 * 1024);
+    const res = await viaMod({ "x-local-proxy-mod": "1" }, undefined, big);
     expect(res.status, await readBody(res)).toBe(200);
+    const init = {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-api-key": "proxy-key" },
+      body: JSON.stringify({ model: "gpt-via-anthropic", max_tokens: 16, messages: [{ role: "user", content: big }] }),
+    };
+    const intercepted = await viaProxy("/v1/messages", init);
+    expect(intercepted.status, await readBody(intercepted)).toBe(200);
+    const direct = await fetch(`${proxy.base}/v1/messages`, init);
+    expect(direct.status, await readBody(direct)).toBe(413);
   });
 
   test("plain requests the router does not know still 404", async () => {
