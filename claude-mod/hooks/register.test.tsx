@@ -56,7 +56,7 @@ const ROUTES: Record<string, unknown> = {
  * Mocks the proxy's HTTP API, the clock, env, session and the SSE child; records
  * each call and each registered command. `baseUrl` is Claude's ANTHROPIC_BASE_URL.
  */
-function mockProxy(on: On, opts: { sse?: string[]; baseUrl?: string; routes?: Record<string, unknown>; env?: Record<string, string>; model?: () => string; contextDown?: () => boolean; store?: Record<string, unknown>; stdout?: string; run?: (command: string, cwd?: string, env?: Record<string, string>) => { exitCode?: number; stdout?: string; stderr?: string } | string | Promise<object | string>; down?: () => boolean; installed?: boolean | (() => boolean); machine?: { sysname: string; machine: string }; hasDisk?: boolean } = {}) {
+function mockProxy(on: On, opts: { sse?: string[]; baseUrl?: string; routes?: Record<string, unknown>; env?: Record<string, string>; model?: () => string; contextDown?: () => boolean; store?: Record<string, unknown>; stdout?: string; run?: (command: string, cwd?: string, env?: Record<string, string>) => { exitCode?: number; stdout?: string; stderr?: string } | string | Promise<object | string>; down?: () => boolean; installed?: boolean | (() => boolean); machine?: { sysname: string; machine: string }; hasDisk?: boolean; version?: string; usage?: null } = {}) {
   const spawned: string[] = []
   mock.store(on, opts.store)
   on('process.run', async ($, e: any) => {
@@ -68,6 +68,11 @@ function mockProxy(on: On, opts: { sse?: string[]; baseUrl?: string; routes?: Re
   // `mockFiles` answers fs events itself; an event is hooked once per test.
   if (!opts.hasDisk) on('fs.exists', () => ({ value: typeof opts.installed === 'function' ? opts.installed() : opts.installed ?? false }))
   on('session.machine', () => ({ value: { release: '1', packageManagers: [], runtimes: [], ...(opts.machine ?? { sysname: 'Linux', machine: 'x86_64' }) } }))
+  on('session.version', () => ({ value: { version: opts.version ?? '2.1.358', base: opts.version ?? '2.1.358' } }))
+  on('turn.step', async function* ($, e) {
+    const usage = opts.usage === null ? null : { input_tokens: 2, output_tokens: 2, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: null, usage } as never
+  })
   const calls: string[] = []
   const commands: string[] = []
   const nativeCommands: string[] = []
@@ -732,25 +737,62 @@ test('a routed session takes the proxy context window only for models the proxy 
   expect(writes.at(-1)).toBeUndefined()
 })
 
+/** One answered model request, as the engine streams it; the kit raises no engine `http.fetch` with it. */
+async function step($: Dollar) {
+  const stream = ($ as any).turn.step({ turnId: 't1', index: 0, model: 'claude-x', messageCount: 1 })
+  for await (const _ of stream) { /* drained */ }
+}
+
+for (const [why, usage, warns] of [['answered', undefined, true], ['failed', null, false]] as const) {
+  test(`a model request that ${why} without reaching the mod ${warns ? 'is told' : 'says nothing'} in the panel`, async ($, on) => {
+    mockProxy(on, { baseUrl: '', routes: ROUTED, usage })
+    await start($)
+    const ui = await statusPane($)
+    expect(await ui.find({ text: /do not reach this mod/ })).toBeUndefined()
+    await step($)
+    expect((await ui.find({ text: /do not reach this mod/ })) !== undefined).toBe(warns)
+    expect(/do not reach this mod/.test((await $.command.run(run('routing'))).text ?? '')).toBe(warns)
+  })
+}
+
+test('a launched session needs no model request of its own to reach the mod', async ($, on) => {
+  mockProxy(on, { version: '2.1.300' })
+  await start($)
+  const ui = await statusPane($)
+  await step($)
+  expect(await ui.find({ text: /do not reach this mod|too old/ })).toBeUndefined()
+})
+
+for (const [version, isOld] of [['2.1.320', true], ['2.0.999', true], ['2.1.321', false], ['2.1.321-dev', false], ['2.2.0', false], ['3.0.0', false], ['unknown', false]] as const) {
+  test(`Claude Code ${version} is ${isOld ? 'too old' : 'not called too old'} for routing`, async ($, on) => {
+    mockProxy(on, { baseUrl: '', routes: ROUTED, version })
+    await start($)
+    const ui = await statusPane($)
+    expect((await ui.find({ text: /too old.*2\.1\.321/ })) !== undefined).toBe(isOld)
+  })
+}
+
 // The kit cannot raise an engine request, so `route` runs here over a stand-in
 // `$`; e2e/routing-mod.test.ts drives it from a real Claude Code.
 const MESSAGES = 'https://api.anthropic.com/v1/messages?beta=true'
-async function send(model: string | undefined, opts: { url?: string; on?: boolean; from?: string; reply?: object | 'down'; status?: string } = {}) {
+async function send(model: string | undefined, opts: { url?: string; on?: boolean; from?: string; reply?: object | 'down' | 'policy'; status?: string } = {}) {
   const sent: { url: string; init?: any }[] = []
   const $ = {
+    session: { id: async () => 'sess-1' },
     store: { get: async () => opts.on ?? true },
     env: { get: async () => undefined },
     state: { get: async () => ({ value: undefined, version: 0 }), set: async () => ({ isSet: true, version: 1 }) },
     process: { run: async () => ({ exitCode: 0, stdout: opts.status ?? `{"address":"${BASE}"}`, stderr: '' }) },
     http: { fetch: async () => {
-      if (opts.reply === 'down') throw new Error('ECONNREFUSED')
+      if (opts.reply === 'down') throw new Error('$.http.fetch failed: ECONNREFUSED: Unable to connect')
+      if (opts.reply === 'policy') throw new Error("$.http.fetch: refused: Couldn't verify your organization's policy")
       return { ok: true, status: 200, headers: {}, text: JSON.stringify(opts.reply ?? { proxy: true }) }
     } },
   }
   const next = Object.assign(async (e: any) => { sent.push(e); return { value: { status: 200, ok: true, headers: {}, text: '' } } }, { origin: { plugin: opts.from ?? 'engine' } })
   const init = {
     method: 'POST',
-    headers: { Authorization: '[redacted]', 'x-api-key': '[redacted]', 'anthropic-version': '2023-06-01' },
+    headers: { Authorization: '[redacted]', 'x-api-key': '[redacted]', 'x-claude-code-session-id': '[redacted]', 'anthropic-version': '2023-06-01' },
     body: model === undefined ? 'not json' : JSON.stringify({ model }),
     compress: 'gzip',
   }
@@ -761,7 +803,7 @@ async function send(model: string | undefined, opts: { url?: string; on?: boolea
 test('a routed request goes to the proxy uncompressed, marked and without the withheld credentials', async () => {
   const { sent } = await send('openai/gpt-x')
   expect(sent?.url).toBe(`${BASE}/mod/v1/messages?beta=true`)
-  expect(sent?.init.headers).toEqual({ 'anthropic-version': '2023-06-01', 'x-local-proxy-mod': '1' })
+  expect(sent?.init.headers).toEqual({ 'anthropic-version': '2023-06-01', 'x-local-proxy-mod': '1', 'x-claude-code-session-id': 'sess-1' })
   expect(sent?.init.compress).toBeUndefined()
   expect(sent?.init.body).toBe('{"model":"openai/gpt-x"}')
   const counted = await send('openai/gpt-x', { url: 'https://api.anthropic.com/v1/messages/count_tokens' })
@@ -786,6 +828,7 @@ test('everything the mod does not route goes on untouched', async () => {
 test('a request the mod cannot route is refused with the cause, never sent', async () => {
   for (const [model, opts, cause] of [
     ['openai/gpt-x', { reply: 'down' }, /nothing answers at http:\/\/127\.0\.0\.1:9999/],
+    ['openai/gpt-x', { reply: 'policy' }, /Claude Code refused the mod's request: Couldn't verify your organization's policy/],
     ['openai/gpt-x', { reply: { version: '0.31.0' } }, /too old/],
     ['openai/gpt-x', { reply: 'down', status: 'running' }, /too old/],
     [undefined, {}, /JSON/],

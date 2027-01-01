@@ -13,6 +13,8 @@ import { mockConfig, startMockUpstream, type MockUpstream } from "./mock-upstrea
 const CLAUDE = Bun.which("claude");
 const { dir: configDir, env: isolatedEnv } = isolatedConfigDir();
 const claudeDir = mkdtempSync(join(tmpdir(), "claude-routing-"));
+const MOD = join(import.meta.dir, "..", "claude-mod");
+const FAKE_ANTHROPIC = join(import.meta.dir, "fixtures", "fake-anthropic");
 let mock: MockUpstream;
 let proxy: ProxyHandle;
 
@@ -23,13 +25,12 @@ const cleanEnv = Object.fromEntries(
 );
 
 /** One `claude -p` over `prompts`, each sent once the one before is answered. */
-async function session(prompts: string[], env: Record<string, string> = {}, args: string[] = []) {
+async function session(prompts: string[], env: Record<string, string> = {}, args: string[] = [], plugins = [MOD, FAKE_ANTHROPIC]) {
   const child = Bun.spawn(
     [
       CLAUDE!, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
       "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--setting-sources", "", "--no-session-persistence",
-      "--plugin-dir", join(import.meta.dir, "..", "claude-mod"),
-      "--plugin-dir", join(import.meta.dir, "fixtures", "fake-anthropic"),
+      ...plugins.flatMap((dir) => ["--plugin-dir", dir]),
       ...args,
     ],
     {
@@ -114,13 +115,32 @@ describe.skipIf(!CLAUDE)("e2e: routing from the mod", () => {
     const seen = mock.requests().at(-1)!;
     expect(seen.body.stream).toBe(true);
     expect(JSON.stringify(seen.headers) + routed.output).not.toContain("proxy-key");
+    // The proxy's per-session account, stats and cache key need the session's id.
+    const id = JSON.parse(routed.output.slice(0, routed.output.indexOf("\n"))).session_id;
+    const stats = await fetch(`${proxy.base}/admin/stats?since=session&session_id=${id}`).then((r) => r.json());
+    expect(stats.summary.requests).toBeGreaterThan(0);
   }, 200_000);
 
   test("Claude models go to Anthropic, and a model picked with /proxy goes to the proxy", async () => {
     const { answers, output } = await session(
-      ["hi", "/proxy model gpt-via-anthropic", "hi again"], {}, ["--model", "claude-sonnet-4-5"]);
+      ["hi", "/proxy model gpt-via-anthropic", "hi again", "/proxy routing"], {}, ["--model", "claude-sonnet-4-5"]);
     expect(answers[0], output).toBe("REACHED-ANTHROPIC");
-    expect(answers.at(-1), output).toBe("oi");
+    expect(answers.at(-2), output).toBe("oi");
+    expect(answers.at(-1), "no warning while the mod sees the requests").toBe("local-proxy: Routing is on.");
+  }, 90_000);
+
+  test("requests that never reach the mod are told, as under an organization's guard", async () => {
+    // A mod loaded before this one sits above it and answers first.
+    const { answers, output } = await session(["hi", "/proxy routing"], {}, ["--model", "gpt-via-anthropic"], [FAKE_ANTHROPIC, MOD]);
+    expect(answers[0], output).toBe("REACHED-ANTHROPIC");
+    expect(answers[1]).toContain("do not reach this mod");
+  }, 90_000);
+
+  test("a session pointed at another endpoint is neither intercepted nor warned about", async () => {
+    const before = mock.requests().length;
+    const { answers, output } = await session(["hi", "/proxy routing"], { ANTHROPIC_BASE_URL: `http://127.0.0.1:${mock.port}` }, ["--model", "claude-sonnet-4-5"]);
+    expect(answers, output).toEqual(["oi", "local-proxy: Routing is on."]);
+    expect(mock.requests().length).toBeGreaterThan(before);
   }, 90_000);
 
   test("a subagent's own proxy model is routed too", async () => {
@@ -140,6 +160,34 @@ describe.skipIf(!CLAUDE)("e2e: routing from the mod", () => {
     const { answers, output } = await session(["hi"], { HTTPS_PROXY: proxy.base }, ["--model", "gpt-via-anthropic"]);
     expect(answers, output).toEqual(["REACHED-ANTHROPIC"]);
   }, 90_000);
+
+  test("the live cache check's mod way works, with the same prefix on every turn", async () => {
+    // The very file run before a release, on an isolated config whose only accounts are the mock's.
+    const upstream = await startMockUpstream({ cacheUsage: Array(20).fill({ input: 1000, read: 800, write: 0 }) });
+    const live = isolatedConfigDir();
+    writeFileSync(authStorePath(live.dir), JSON.stringify({ mock_anthropic: { type: "api", key: "k" } }));
+    writeFileSync(join(live.dir, "config.yaml"), mockConfig(`http://127.0.0.1:${upstream.port}`));
+    const run = Bun.spawn([process.execPath, "test", "live-cache.test.ts"], {
+      cwd: import.meta.dir,
+      env: {
+        ...cleanEnv, ...live.env, PATH: process.env.PATH, LOCAL_PROXY_LIVE: "1", LOCAL_PROXY_LIVE_VIA: "mod",
+        LOCAL_PROXY_LIVE_MODELS: "claude-opus-5-5+gpt-via-anthropic", LOCAL_PROXY_LIVE_FALLBACK: "mock_anthropic/claude-sonnet-4-5",
+      },
+      stdout: "pipe", stderr: "pipe",
+    });
+    const output = (await Promise.all([new Response(run.stdout).text(), new Response(run.stderr).text()])).join("");
+    expect(await run.exited, output).toBe(0);
+    expect(output).toContain(" 1 pass");
+
+    const turns = upstream.requests().map((r) => r.body as any);
+    upstream.stop();
+    await removeDir(live.dir);
+    expect(turns.length).toBe(3);
+    // What the upstream caches ahead of the conversation; the billing block alone may change.
+    const prefix = (body: any) => JSON.stringify([body.tools, body.system.filter((block: any) => !block.text.startsWith("x-anthropic-billing-header"))]);
+    expect(turns.map(prefix)).toEqual(Array(3).fill(prefix(turns[0])));
+    for (const turn of turns) expect(JSON.stringify(turn)).toContain('"cache_control"');
+  }, 200_000);
 
   // From here on the proxy is down until a session starts it.
   test("two sessions opened at once share the one proxy they start, which outlives them", async () => {
