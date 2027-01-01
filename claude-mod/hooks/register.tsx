@@ -205,7 +205,7 @@ async function cli($: $, args: readonly string[], timeoutMs: number) {
       if (command === installed || !/ENOENT|not found/i.test(String(err))) throw new Unavailable('error', `could not run ${command}: ${messageOf(err)}`)
     }
   }
-  throw new Unavailable('absent', 'local-proxy is not installed (looked in PATH and in ~/.local/bin); open /proxy to install it')
+  throw new Unavailable('absent', 'local-proxy is not installed (looked in PATH and in ~/.local/bin); /proxy can install it')
 }
 
 /** The configured proxy's address and whether something answers there, from the CLI: the port is its to know. */
@@ -742,7 +742,11 @@ async function act($: $, method: string, path: string, body?: unknown) {
   await refresh($, true)
 }
 
-const ask = ($: $, p: ProxyPending) => update($, confirm, () => p)
+/** Asks for confirmation with Cancel in focus: a second Enter must not confirm. */
+async function ask($: $, p: ProxyPending) {
+  await update($, confirm, () => p)
+  await $.ui.focus({ requestId: PANE, key: 'confirm-no' }).catch(() => {})
+}
 
 /** The newest lines that fit in `rows` once each wraps at `columns`. */
 export function tailFit(lines: readonly string[], rows: number, columns: number): string[] {

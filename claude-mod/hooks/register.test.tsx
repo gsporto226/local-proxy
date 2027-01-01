@@ -593,6 +593,8 @@ for (const [os, env, machine, argv, target] of [
 ] as const) {
   test(`${os}: the panel installs the pinned release once confirmed, then starts the proxy`, async ($, on) => {
     const bare = bareMachine()
+    const focused: unknown[] = []
+    on('ui.focus', { plugin: '*' }, ($, e) => { focused.push(e); return { value: {} } as never })
     const { spawned } = mockProxy(on, { ...bare, env, machine, store: { routing: true } })
     await start($)
     const ui = await statusPane($)
@@ -601,7 +603,8 @@ for (const [os, env, machine, argv, target] of [
     const detail = await ui.find({ text: /SHA256/ })
     expect(JSON.stringify(detail)).toContain(`https://github.com/gsporto226/local-proxy/releases/tag/v${REQUIRED_PROXY}`)
     expect(JSON.stringify(detail)).toContain(JSON.stringify(target).slice(1, -1))
-    expect(JSON.stringify(await ui.find({ key: 'confirm-no' }))).toContain('"autoFocus":true')
+    // `autoFocus` alone leaves an open pane's ring where it was: on Confirm.
+    expect(focused).toMatchObject([{ requestId: 'proxy', element: 'confirm-no' }])
     await ui.press({ key: 'confirm-no' })
     expect(spawned.filter(c => INSTALLER.test(c))).toEqual([])
     await ui.press({ key: 'install' })
