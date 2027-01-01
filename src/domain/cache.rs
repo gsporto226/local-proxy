@@ -119,7 +119,16 @@ impl CacheObservation {
                     .take_while(|m| matches!(m["role"].as_str(), Some("system" | "developer")))
             })
             .collect();
-        let prefix = json!({"system": body.get("system"), "instructions": body.get("instructions"), "tools": body.get("tools"), "developer_messages": instructions});
+        // Claude Code's billing block changes on every request by design.
+        let mut system = body.get("system").cloned();
+        if let Some(Value::Array(blocks)) = &mut system {
+            blocks.retain(|b| {
+                !b["text"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with(super::ir::BILLING_PREFIX))
+            });
+        }
+        let prefix = json!({"system": system, "instructions": body.get("instructions"), "tools": body.get("tools"), "developer_messages": instructions});
         Self {
             provider: provider.to_string(),
             model: model.to_string(),
@@ -287,6 +296,21 @@ mod tests {
         let leading = |text| json!({"messages": [{"role": "developer", "content": text}]});
         assert_eq!(
             observe(&leading("b")).changes_from(&observe(&leading("a"))),
+            vec![CacheDiagnostic::StablePrefixChanged]
+        );
+    }
+
+    #[test]
+    fn observations_ignore_the_per_request_billing_block() {
+        let observe = |billing: &str, system: &str| {
+            let body = json!({"system": [{"type": "text", "text": billing}, {"type": "text", "text": system}]});
+            CacheObservation::new("claude", "opus", "work", &body)
+        };
+        let first = observe("x-anthropic-billing-header: cch=1;", "stable");
+        let next = observe("x-anthropic-billing-header: cch=2;", "stable");
+        assert_eq!(next.changes_from(&first), vec![]);
+        assert_eq!(
+            observe("x-anthropic-billing-header: cch=2;", "other").changes_from(&first),
             vec![CacheDiagnostic::StablePrefixChanged]
         );
     }
