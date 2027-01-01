@@ -403,7 +403,7 @@ The `claude-mod/` folder is a Claude Code plugin (mod), and this repository is i
 
 - Routing: a plain `claude` uses the proxy's models, with no `launch` and no environment variables. See [Route a plain `claude`](#route-a-plain-claude).
 
-- `/proxy <args>`: runs the `local-proxy` CLI inside the session (for example `/proxy model kimi-k2.6`).
+- `/proxy <args>`: runs the `local-proxy` CLI inside the session (for example `/proxy account`). In a session opened by `launch` it runs in the session's folder, so it edits the config `launch` read; in any other, in your home folder, like the shared proxy.
 - `/proxy` with no arguments: opens a panel with status, per-account upstream quotas, accounts, models, stats and logs, fed by the `/admin` API.
 - `/proxy model <provider/model>` and `/proxy effort <level>` select the current
   Claude Code conversation's model and effort through its native commands.
@@ -457,8 +457,8 @@ With routing on:
 
 - The mod starts the proxy if it is down. All sessions share that one, and it keeps running after they close. Stop it with `local-proxy stop`; the next routed session starts it again.
 - Models of the proxy's catalog go to the proxy, those of subagents included. Claude models go there only if the proxy has a Claude account or a route for them. Otherwise they go straight to Anthropic, with your own login.
-- A request the proxy should get but cannot is refused with the cause. It never falls back to Anthropic.
-- Pick a model with `/proxy model <provider/model>`. To see the catalog in `/model`, press **Proxy models in /model** in the Status tab. It adds rows to your Claude Code `settings.json` after you confirm, and **Update list** refreshes them. Use those rows for Code Mode: it only accepts ids shaped like theirs.
+- A request the proxy should get but cannot is refused with the cause. It never falls back to Anthropic. One lost halfway, because the proxy stopped, is not sent again either: the proxy may already have acted on it.
+- Pick a model with `/proxy model <provider/model>`. To see the catalog in `/model`, press **Proxy models in /model** in the Status tab. It adds rows to your Claude Code `settings.json` after you confirm, and **Update list** refreshes them. Use those rows for Code Mode: it only accepts ids shaped like theirs. In exchange, Claude Code takes them for a Claude model and applies that model's context window; a model picked with `/proxy model` gets its own.
 
 The Status tab names the proxy's state: not installed, installing, stopped, starting, running, incompatible (too old; run `local-proxy update`) or error, with the cause.
 
@@ -467,6 +467,7 @@ To turn it off, press **Routing: on** or run `/proxy routing off`. Before you di
 Limits:
 
 - Where an organization manages Claude Code (managed settings, Team or Enterprise login), Claude Code keeps its requests from personal mods and routing has no effect. The panel says so after the first answer of the session.
+- `server.host` must be a loopback address or a wildcard (`127.0.0.1`, `::1`, `0.0.0.0`, `::`). Bound to one LAN address, the proxy does not serve the mod, and the panel says so.
 - A session already pointed elsewhere, by `launch`, `ANTHROPIC_BASE_URL` or another provider, is left alone.
 - `claude -p` and the SDK are routed too, but never install anything.
 - On a minimal Linux, the prebuilt binary also needs `libdbus-1.so.3` (`libdbus-1-3` on Debian and Ubuntu).

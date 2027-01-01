@@ -76,11 +76,20 @@ mod aceita e também a tag que o botão "Install proxy" baixa (`v` + versão).
 - Aumente-a quando o mod passar a depender de algo que só existe num proxy mais
   novo, ou quando o release fixado tiver um defeito que quem instala não deve
   receber. Um release comum do proxy não exige mudá-la.
-- Ela só pode apontar para um release publicado com os binários. Se o mod
-  depende do release que está saindo, publique a tag do proxy primeiro e só
-  depois aumente `version` em `claude-mod/.claude-plugin/plugin.json`: é esse
-  bump que entrega o mod a quem já o tem. Confira com
-  `gh release view v<REQUIRED_PROXY>`.
+- Ela só pode apontar para um release publicado com os binários. Quem instala o
+  mod pela primeira vez recebe o que está em `main`, seja qual for a `version`;
+  quem já o tem só recebe quando a `version` em
+  `claude-mod/.claude-plugin/plugin.json` aumenta. Por isso, se o mod depende do
+  release que está saindo (hoje, o v0.32.0):
+  1. faça o commit `chore: release` no branch e envie só a tag (o workflow
+     compila qualquer tag `v*`);
+  2. espere `gh release view v<REQUIRED_PROXY>` listar os binários e os `.sha256`;
+  3. só então leve o branch a `main`, sem squash, para a tag ficar no histórico;
+  4. aumente a `version` do mod, nesse mesmo merge ou depois.
+- O mod recusa qualquer proxy numerado abaixo de `REQUIRED_PROXY`. Builds debug
+  se identificam como `<versão>-dev` e são aceitos com qualquer número: é o que
+  deixa o desenvolvimento e o e2e funcionarem antes do release. Um
+  `cargo build --release` local não tem o sufixo e segue a regra dos usuários.
 - Ao mudar `install.sh` ou `install.ps1`, copie-os para `claude-mod/scripts/`;
   `e2e/install.test.ts` (no CI) falha se divergirem.
 
